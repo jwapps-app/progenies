@@ -2,8 +2,8 @@
 # builds both resolve): a tag can be re-pointed upstream at any time, a digest
 # cannot. Dependabot (.github/dependabot.yml) proposes the bumps; the trailing
 # comment records what the digest was when pinned.
-FROM python:3.11-slim@sha256:9534e5a8e315485d4061ed659af0fd78a284c015f9b73661b41d6bab25604534
-# python:3.11-slim as of 2026-09-02
+FROM python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34
+# python:3.11-slim as of 2026-12-02
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
