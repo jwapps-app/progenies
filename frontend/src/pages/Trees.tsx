@@ -1,23 +1,15 @@
 import { FormEvent, useEffect, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { Link } from "react-router-dom";
 import { api } from "../api/client";
 import { useAuth } from "../store/auth";
 import type { DirectoryUser, Share, Tree, UserInfo } from "../types";
 import Modal from "../components/ui/Modal";
-import ThemeToggle from "../components/ui/ThemeToggle";
-import {
-  getGlobalOrientation,
-  setGlobalOrientation,
-  type Orientation,
-} from "../utils/orientation";
+import { AppBar, Icon, Popover } from "../components/ui/Heritage";
+import { storage } from "../utils/storage";
+import { coverFor, covers, filterTrees } from "../utils/gallery";
 
 export default function TreesPage() {
-  const navigate = useNavigate();
-  const { username, logout } = useAuth();
   const [trees, setTrees] = useState<Tree[]>([]);
-  const [globalOrientation, setGlobalOrientationState] = useState<Orientation>(
-    getGlobalOrientation
-  );
   // Admin user management (only shown when the signed-in account is an admin).
   const [isAdmin, setIsAdmin] = useState(false);
   const [showUsers, setShowUsers] = useState(false);
@@ -28,6 +20,15 @@ export default function TreesPage() {
   const [description, setDescription] = useState("");
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const [newTree, setNewTree] = useState(false);
+  const [query, setQuery] = useState("");
+  const [scope, setScope] = useState("all");
+  const [list, setList] = useState(() => storage.get("progenies.gallery") === "list");
+  const [coverTree, setCoverTree] = useState<Tree | null>(null);
+  const visible = filterTrees(trees, query, scope);
+  const coverKey = (id: string) => "progenies.cover." + id;
+  const cover = (id: string) => coverFor(id, storage.get(coverKey(id)));
 
   async function refresh() {
     setLoading(true);
@@ -58,6 +59,9 @@ export default function TreesPage() {
       setName("");
       setDescription("");
       setTrees((t) => [tree, ...t]);
+      setNewTree(false);
+      setScope("all");
+      setQuery("");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to create tree");
     } finally {
@@ -70,6 +74,7 @@ export default function TreesPage() {
     setError(null);
     try {
       await api.deleteTree(tree.id);
+      storage.remove(coverKey(tree.id));
       setTrees((t) => t.filter((x) => x.id !== tree.id));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to delete tree");
@@ -77,123 +82,98 @@ export default function TreesPage() {
   }
 
   return (
-    <div className="mx-auto max-w-4xl px-4 py-8">
-      <header className="mb-8 flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-bold text-brand dark:text-brand-soft">Your Family Trees</h1>
-          <p className="text-sm text-gray-500 dark:text-slate-400">Signed in as {username}</p>
+    <>
+      <AppBar onUsers={isAdmin ? () => setShowUsers(true) : undefined} />
+      <main className="gallery">
+        <div className="gallery-title">
+          <h1>Your family trees</h1>
+          <button className="primary" onClick={() => { setError(null); setNewTree(true); }}>+ New tree</button>
         </div>
-        <div className="flex items-center gap-2">
-          {isAdmin && (
-            <button
-              onClick={() => setShowUsers(true)}
-              title="Manage user accounts"
-              className="rounded-lg border border-gray-300 px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-100 dark:border-slate-600 dark:text-slate-200 dark:hover:bg-slate-700"
-            >
-              Users
-            </button>
-          )}
-          <button
-            onClick={() => {
-              const next: Orientation =
-                globalOrientation === "vertical" ? "horizontal" : "vertical";
-              setGlobalOrientation(next);
-              setGlobalOrientationState(next);
-            }}
-            title="Default chart layout for all trees (each tree's own toggle can override this)"
-            className="rounded-lg border border-gray-300 px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-100 dark:border-slate-600 dark:text-slate-200 dark:hover:bg-slate-700"
-          >
-            Default: {globalOrientation === "vertical" ? "⬇ Top-down" : "➡ Left-right"}
-          </button>
-          <ThemeToggle />
-          <button
-            onClick={async () => {
-              await logout();
-              navigate("/login");
-            }}
-            className="rounded-lg border border-gray-300 px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-100 dark:border-slate-600 dark:text-slate-200 dark:hover:bg-slate-700"
-          >
-            Sign out
-          </button>
-        </div>
-      </header>
-
-      <form onSubmit={handleCreate} className="mb-8 rounded-xl bg-white p-5 shadow dark:bg-slate-800">
-        <h2 className="mb-3 font-semibold text-gray-800 dark:text-slate-100">Create a new tree</h2>
-        <div className="grid gap-3 sm:grid-cols-2">
-          <input
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="Tree name (e.g. Smith Family)"
-            className="rounded-lg border border-gray-300 px-3 py-2 focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand dark:border-slate-600 dark:bg-slate-700 dark:text-slate-100 dark:placeholder-slate-400"
-          />
-          <input
-            value={description}
-            onChange={(e) => setDescription(e.target.value)}
-            placeholder="Description (optional)"
-            className="rounded-lg border border-gray-300 px-3 py-2 focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand dark:border-slate-600 dark:bg-slate-700 dark:text-slate-100 dark:placeholder-slate-400"
-          />
-        </div>
-        <button
-          type="submit"
-          disabled={creating}
-          className="mt-3 rounded-lg bg-brand px-4 py-2 font-medium text-white hover:bg-brand-light disabled:opacity-50"
-        >
-          {creating ? "Creating…" : "Create tree"}
-        </button>
-      </form>
-
-      {showUsers && <UsersPanel onClose={() => setShowUsers(false)} />}
-
-      {error && <p className="mb-4 text-sm text-red-600 dark:text-red-400">{error}</p>}
-
-      {loading ? (
-        <p className="text-gray-500 dark:text-slate-400">Loading trees…</p>
-      ) : trees.length === 0 ? (
-        <p className="text-gray-500 dark:text-slate-400">No trees yet. Create one above to get started.</p>
-      ) : (
-        <ul className="grid gap-4 sm:grid-cols-2">
-          {trees.map((tree) => (
-            <li
-              key={tree.id}
-              className="rounded-xl bg-white p-5 shadow transition hover:shadow-md dark:bg-slate-800"
-            >
-              <div className="flex items-start justify-between gap-2">
-                <button onClick={() => navigate(`/trees/${tree.id}`)} className="min-w-0 text-left">
-                  <h3 className="font-semibold text-brand dark:text-brand-soft">{tree.name}</h3>
-                  {tree.role !== "owner" && (
-                    <span className="mt-1 inline-block rounded bg-brand/10 px-1.5 py-0.5 text-xs font-medium text-brand dark:text-brand-soft">
-                      {tree.role === "viewer" ? "👁 View" : "✎ Edit"} · shared by {tree.owner_username}
-                    </span>
-                  )}
-                  {tree.description && (
-                    <p className="mt-1 text-sm text-gray-500 dark:text-slate-400">{tree.description}</p>
-                  )}
+        {trees.length > 0 && (
+          <div className="gallery-tools">
+            <label className="search-box"><Icon name="search" />
+              <input type="search" aria-label="Search trees" placeholder="Search trees"
+                value={query} onChange={e => setQuery(e.target.value)} />
+            </label>
+            <select aria-label="Filter trees" className="field" value={scope} onChange={e => setScope(e.target.value)}>
+              <option value="all">All trees</option>
+              <option value="mine">My trees</option>
+              <option value="shared">Shared with me</option>
+            </select>
+            <div className="switch ml-auto">
+              {(["grid", "list"] as const).map(mode => (
+                <button key={mode} aria-label={mode + " view"} title={mode + " view"}
+                  aria-pressed={list === (mode === "list")}
+                  onClick={() => { storage.set("progenies.gallery", mode); setList(mode === "list"); }}>
+                  <Icon name={mode} />
                 </button>
-                {tree.role === "owner" && (
-                  <div className="flex shrink-0 items-center gap-2 text-sm">
-                    <button
-                      onClick={() => setSharingTree(tree)}
-                      className="text-gray-400 hover:text-brand dark:text-slate-500 dark:hover:text-brand-soft"
-                      title="Share with collaborators"
-                    >
-                      Share
-                    </button>
-                    <button
-                      onClick={() => handleDelete(tree)}
-                      className="text-gray-400 hover:text-red-600 dark:text-slate-500 dark:hover:text-red-400"
-                      title="Delete tree"
-                    >
-                      ✕
-                    </button>
+              ))}
+            </div>
+          </div>
+        )}
+        {error && !newTree && <p role="alert" className="mb-4 text-red-600 dark:text-red-300">{error}</p>}
+        {loading ? <p>Loading…</p> : !trees.length ? (
+          <div className="empty-library">
+            <div className="landscape scene-0" />
+            <h2>Start your first family tree</h2>
+            <p>Choose New tree to begin with a person or import a GEDCOM file.</p>
+          </div>
+        ) : !visible.length ? (
+          <p>No matching trees. <button className="underline" onClick={() => { setScope("all"); setQuery(""); }}>Clear filters</button></p>
+        ) : (
+          <ul className={list ? "tree-list" : "tree-grid"}>
+            {visible.map(tree => {
+              const art = cover(tree.id);
+              return (
+                <li key={tree.id} className="tree-tile">
+                  {list ? <div className={'botanical scene-' + art}><Icon name={(["leaf", "sprig", "palm", "willow"] as const)[art]} /></div>
+                    : <div className={'landscape scene-' + art} />}
+                  <div className="tile-info">
+                    <h2><Link to={'/trees/' + tree.id}>{tree.name}</Link></h2>
+                    {tree.description && <p>{tree.description}</p>}
+                    {tree.role !== "owner" && <p className="mt-2"><span className="role-label">{tree.role === "viewer" ? "View only" : "Can edit"}</span> Shared by {tree.owner_username}</p>}
                   </div>
-                )}
-              </div>
-            </li>
-          ))}
-        </ul>
-      )}
+                  <div className="tile-actions">
+                    {tree.role === "owner" && <button className="share" aria-label={'Share ' + tree.name} onClick={() => setSharingTree(tree)}>
+                      <Icon name="share" /><span className="hidden sm:block">Share</span>
+                    </button>}
+                    <Popover label={'Options for ' + tree.name} trigger="•••">
+                      <button onClick={() => setCoverTree(tree)}>Choose cover</button>
+                      {tree.role === "owner" && <button className="text-red-700 dark:text-red-300" onClick={() => handleDelete(tree)}>Delete tree…</button>}
+                    </Popover>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </main>
 
+      {coverTree && <Modal title="Choose cover" onClose={() => setCoverTree(null)}>
+        <p className="mb-4 text-sm">Choose the artwork for {coverTree.name} on this device.</p>
+        <div className="grid gap-3">
+          {covers.map((label, i) => (
+            <button key={label} aria-pressed={i === cover(coverTree.id)}
+              className="cover-choice" onClick={() => {
+                storage.set(coverKey(coverTree.id), String(i));
+                setCoverTree(null);
+              }}>
+              <span className={'landscape scene-' + i} />{label}
+            </button>
+          ))}
+        </div>
+      </Modal>}
+      {newTree && <Modal title="Create a new tree" onClose={() => {
+        if (!creating) { setNewTree(false); setError(null); setName(""); setDescription(""); }
+      }}>
+        <form onSubmit={handleCreate} className="grid gap-4 text-sm">
+          <label>Tree name<input autoFocus required maxLength={255} className="field mt-1 w-full" placeholder="Smith Family" value={name} onChange={e => setName(e.target.value)} /></label>
+          <label>Description (optional)<textarea rows={3} maxLength={4096} className="field mt-1 w-full" value={description} onChange={e => setDescription(e.target.value)} /></label>
+          {error && <p role="alert" className="text-red-600 dark:text-red-300">{error}</p>}
+          <button className="primary" disabled={creating || !name.trim()}>{creating ? "Creating…" : "Create tree"}</button>
+        </form>
+      </Modal>}
+      {showUsers && <UsersPanel onClose={() => setShowUsers(false)} />}
       {sharingTree && (
         <ShareDialog
           tree={sharingTree}
@@ -207,7 +187,7 @@ export default function TreesPage() {
           }}
         />
       )}
-    </div>
+    </>
   );
 }
 

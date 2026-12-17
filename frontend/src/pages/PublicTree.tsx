@@ -143,7 +143,8 @@ export default function PublicTreePage() {
 
   return (
     <div className="flex h-full flex-col">
-      <header className="flex flex-wrap items-center gap-3 border-b border-gray-200 bg-white px-4 py-3 dark:border-slate-700 dark:bg-slate-800">
+      <header className="masthead flex-wrap">
+        <img src="/favicon.svg" width="32" height="32" alt="" />
         <h1 className="font-semibold text-brand dark:text-brand-soft">
           {treeName || "Family tree"}
         </h1>
@@ -152,12 +153,12 @@ export default function PublicTreePage() {
         </span>
         {individuals.length > 0 && (
           <>
-            <label className="ml-auto flex items-center gap-2 text-sm text-gray-600 dark:text-slate-300">
+            <label className="ml-auto flex min-w-0 items-center gap-2 text-sm text-gray-600 dark:text-slate-300">
               Root person
               <select
                 value={rootId ?? ""}
                 onChange={(e) => setRootId(e.target.value)}
-                className="rounded-lg border border-gray-300 px-2 py-1.5 text-sm dark:border-slate-600 dark:bg-slate-700 dark:text-slate-100"
+                className="min-w-0 max-w-52 rounded-lg border border-gray-300 px-2 py-1.5 text-sm dark:border-slate-600 dark:bg-slate-700 dark:text-slate-100"
               >
                 {sorted.map((p) => (
                   <option key={p.id} value={p.id}>
@@ -192,7 +193,7 @@ export default function PublicTreePage() {
         </p>
       )}
 
-      <main className="min-h-0 flex-1 bg-slate-50 dark:bg-slate-900">
+      <main className="chart-canvas relative min-h-0 flex-1">
         {loading || (rootId && !shown && !chartError) ? (
           <div className="flex h-full items-center justify-center text-gray-500 dark:text-slate-400">
             Loading…

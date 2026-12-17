@@ -1,3 +1,5 @@
+import ZoomBar from "./ZoomBar";
+import type { ChartZoom } from "./chartCard";
 import { useEffect, useRef } from "react";
 import * as d3 from "d3";
 import type { AncestorNode } from "../../types";
@@ -38,6 +40,8 @@ const H_GAP = 30; // horizontal gap between adjacent ancestors
  * (each person's `children` are their parents).
  */
 export default function AncestorChart({ root, onSelect, theme, highlightIds }: Props) {
+  const controlsRef = useRef<ChartZoom | null>(null);
+  const percent = useRef<HTMLOutputElement>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
   // Preserve the user's pan/zoom across redraws of the SAME root (edits, theme
   // changes); only fit-to-view when the root changes.
@@ -135,7 +139,7 @@ export default function AncestorChart({ root, onSelect, theme, highlightIds }: P
           event.stopPropagation();
           if (clickable) onSelect(n.data.id);
         });
-      drawCard(gBox, n.data, P);
+      drawCard(gBox, n.data, P, undefined, n.data === root);
       controls.push({
         el: gBox.node()!,
         x: sx(n),
@@ -166,6 +170,8 @@ export default function AncestorChart({ root, onSelect, theme, highlightIds }: P
       maxY = Math.max(maxY, sy(n) + cs.h / 2);
     }
     const vp = setupChartViewport({
+      controlsRef,
+      percent,
       svgEl,
       zoomTarget: gZoom,
       bounds: { minX, maxX, minY, maxY },
@@ -190,5 +196,10 @@ export default function AncestorChart({ root, onSelect, theme, highlightIds }: P
     applyHighlights();
   }, [highlightIds]);
 
-  return <svg ref={svgRef} className="h-full w-full" />;
+  return (
+    <>
+      <svg ref={svgRef} className="family-chart h-full w-full" />
+      <ZoomBar controls={controlsRef} percent={percent} />
+    </>
+  );
 }

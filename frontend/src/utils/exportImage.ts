@@ -48,21 +48,14 @@ export function exportChartPng(svg: SVGSVGElement, filename: string, bg: string)
     clone.insertBefore(bgRect, cloneG);
 
     const xml = new XMLSerializer().serializeToString(clone);
-    // A Blob object URL, not a base64 data URL — the btoa route spread the whole
-    // serialized SVG as call arguments, and engines cap spread length (~65k), so
-    // large trees threw RangeError before the pixel guard even ran.
-    const svgUrl = URL.createObjectURL(new Blob([xml], { type: "image/svg+xml;charset=utf-8" }));
-
     // 2× for crispness, scaled down when the tree is so large that would blow
     // past the canvas pixel budget.
     const scale = Math.min(2, Math.sqrt(MAX_PIXELS / (w * h)));
     const img = new Image();
     img.onerror = () => {
-      URL.revokeObjectURL(svgUrl);
       reject(new Error("Could not render the chart image"));
     };
     img.onload = () => {
-      URL.revokeObjectURL(svgUrl);
       const canvas = document.createElement("canvas");
       canvas.width = Math.round(w * scale);
       canvas.height = Math.round(h * scale);
@@ -87,6 +80,14 @@ export function exportChartPng(svg: SVGSVGElement, filename: string, bg: string)
         resolve();
       }, "image/png");
     };
-    img.src = svgUrl;
+    // A data: URL, because the site's security policy allows images from data: but
+    // not blob:. FileReader does the encoding, so a large tree is not limited by how
+    // many arguments a call can take (as it would be with btoa).
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("Could not render the chart image"));
+    reader.onload = () => {
+      img.src = reader.result as string;
+    };
+    reader.readAsDataURL(new Blob([xml], { type: "image/svg+xml;charset=utf-8" }));
   });
 }

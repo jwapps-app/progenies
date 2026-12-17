@@ -46,13 +46,14 @@ export default function LoginPage() {
   }
 
   return (
-    <div className="relative flex min-h-full items-center justify-center px-4">
+    <div className="chart-canvas relative flex min-h-full items-center justify-center px-4">
       <div className="absolute right-4 top-4">
         <ThemeToggle />
       </div>
       <div className="w-full max-w-sm rounded-2xl bg-white p-8 shadow-lg dark:bg-slate-800">
         <div className="mb-6 text-center">
-          <h1 className="text-3xl font-bold text-brand dark:text-brand-soft">{APP_NAME}</h1>
+          <img src="/favicon.svg" width="46" height="46" className="mx-auto mb-3" alt="" />
+          <h1 className="heritage-title text-4xl">{APP_NAME}</h1>
           <p className="mt-1 text-sm text-gray-500 dark:text-slate-400">{APP_TAGLINE}</p>
         </div>
 
