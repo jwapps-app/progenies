@@ -6,7 +6,7 @@ individuals list (notes omitted unless asked for).
 """
 import uuid
 
-PHOTO = "data:image/jpeg;base64,QUJD"
+PHOTO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 
 
 def _mk_tree(client, headers, name):

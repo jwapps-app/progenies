@@ -10,6 +10,7 @@ function person(id: string, over: Partial<Individual> = {}): Individual {
     middle_name: null,
     surname: null,
     married_name: null,
+    name_suffix: null,
     nickname: null,
     sex: null,
     birth_date: null,

@@ -3,7 +3,7 @@ import ReactDOM from "react-dom/client";
 import { BrowserRouter } from "react-router-dom";
 import App from "./App";
 import { setAuthLostHandler } from "./api/client";
-import { useAuth } from "./store/auth";
+import { retryWhenOnline, useAuth } from "./store/auth";
 import { APP_TITLE } from "./branding";
 import "./index.css";
 
@@ -27,6 +27,7 @@ setAuthLostHandler(() => useAuth.getState().clearSession());
 // Try to restore a session from the refresh cookie before first render decisions,
 // so a page reload keeps the user signed in instead of bouncing to /login.
 void useAuth.getState().restore();
+retryWhenOnline();
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>

@@ -78,3 +78,13 @@ input[type="date"]::-webkit-date-and-time-value {
 input[type="date"]::-webkit-datetime-edit {
   padding: 0;
 }
+
+/* Where the keyboard is on a chart (see visualizations/chartKeyboard.ts). */
+.chart-control:focus {
+  outline: none;
+}
+.chart-control:focus-visible {
+  outline: 3px solid var(--chart-marriage);
+  outline-offset: 3px;
+  border-radius: 8px;
+}

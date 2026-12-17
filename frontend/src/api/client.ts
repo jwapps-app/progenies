@@ -38,7 +38,8 @@ export function setAuthLostHandler(handler: () => void): void {
   onAuthLost = handler;
 }
 
-class ApiError extends Error {
+/** The server answered, and said no. */
+export class ApiError extends Error {
   status: number;
   constructor(status: number, message: string) {
     super(message);
@@ -46,68 +47,99 @@ class ApiError extends Error {
   }
 }
 
+/** Whether repeating a failed request unchanged would only fail again. False
+ * when the server wasn't reached, was broken or busy, or wants a new login. */
+export function isFinal(err: unknown): boolean {
+  return (
+    err instanceof ApiError &&
+    err.status >= 400 &&
+    err.status < 500 &&
+    ![401, 408, 429].includes(err.status)
+  );
+}
+
+const UNREACHABLE = "Can't reach the server — check your connection and try again";
+
 async function rawRequest(path: string, options: RequestInit): Promise<Response> {
   const headers = new Headers(options.headers);
   // Public share-link reads are unauthenticated — don't attach the Bearer token
   // or send the session/refresh cookie to them.
   const isPublic = path.startsWith("/public/");
   if (accessToken && !isPublic) headers.set("Authorization", `Bearer ${accessToken}`);
-  return fetch(`${BASE_URL}${path}`, {
-    ...options,
-    headers,
-    credentials: isPublic ? "omit" : "include",
-  });
+  try {
+    return await fetch(`${BASE_URL}${path}`, {
+      ...options,
+      headers,
+      credentials: isPublic ? "omit" : "include",
+    });
+  } catch {
+    throw new Error(UNREACHABLE); // the browser's own wording is "Failed to fetch"
+  }
 }
 
-// Single-flight: concurrent 401s (e.g. three parallel fetches after token
-// expiry) share ONE refresh call instead of racing the endpoint — with token
-// rotation, the losers of that race would present a stale token and log the
-// user out spuriously.
-let refreshInFlight: Promise<{ access_token: string; username: string } | null> | null = null;
+interface Session {
+  access_token: string;
+  username: string;
+}
+/** "signed-out": the server refused the cookie. "unreachable": it never got to
+ * say, so the session may well still be good. */
+type RefreshResult = Session | "signed-out" | "unreachable";
 
-function doRefresh(): Promise<{ access_token: string; username: string } | null> {
-  if (!refreshInFlight) {
-    refreshInFlight = (async () => {
-      try {
-        const res = await fetch(`${BASE_URL}/auth/refresh`, {
-          method: "POST",
-          credentials: "include",
-        });
-        if (!res.ok) return null;
-        const data = await res.json();
-        accessToken = data.access_token;
-        return data;
-      } catch {
-        return null;
-      } finally {
-        refreshInFlight = null;
+async function requestRefresh(): Promise<RefreshResult> {
+  for (let attempt = 1; ; attempt++) {
+    let res: Response;
+    try {
+      res = await fetch(`${BASE_URL}/auth/refresh`, { method: "POST", credentials: "include" });
+      if (res.ok) {
+        const session: Session = await res.json();
+        accessToken = session.access_token;
+        return session;
       }
-    })();
+    } catch {
+      return "unreachable";
+    }
+    if (res.status === 401 || res.status === 403) return "signed-out";
+    // 409: another tab has just used this cookie. Its replacement is on the
+    // way to this browser, so ask again with that one.
+    if (res.status !== 409 || attempt === 4) return "unreachable";
+    await new Promise((resolve) => setTimeout(resolve, 300 * attempt));
+  }
+}
+
+// One refresh at a time. Each one replaces the cookie, so a second presented
+// with the old cookie would be refused: concurrent 401s in this tab share ONE
+// call, and tabs take turns through a browser-wide lock where the browser has
+// one (secure origins only; elsewhere the 409 retry above covers it).
+let refreshInFlight: Promise<RefreshResult> | null = null;
+
+function doRefresh(): Promise<RefreshResult> {
+  if (!refreshInFlight) {
+    const turn = async () =>
+      navigator.locks
+        ? await navigator.locks.request("auth-refresh", requestRefresh)
+        : await requestRefresh();
+    refreshInFlight = turn().finally(() => {
+      refreshInFlight = null;
+    });
   }
   return refreshInFlight;
 }
 
-async function tryRefresh(): Promise<boolean> {
-  return (await doRefresh()) !== null;
-}
-
 /** Attempt to restore a session from the httpOnly refresh cookie (e.g. after a
- * page reload). Returns the username on success, or null. */
-export async function restoreSession(): Promise<string | null> {
-  const data = await doRefresh();
-  return data ? data.username : null;
-}
+ * page reload). */
+export const restoreSession = doRefresh;
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   let res = await rawRequest(path, options);
 
   if (res.status === 401 && !path.startsWith("/auth/") && !path.startsWith("/public/")) {
-    const refreshed = await tryRefresh();
-    if (refreshed) {
-      res = await rawRequest(path, options);
-    } else {
+    const refreshed = await doRefresh();
+    if (refreshed === "unreachable") throw new Error(UNREACHABLE);
+    if (refreshed === "signed-out") {
       accessToken = null;
       onAuthLost?.();
+    } else {
+      res = await rawRequest(path, options);
     }
   }
 
@@ -115,7 +147,10 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     let detail = res.statusText;
     try {
       const body = await res.json();
-      detail = body.detail ?? detail;
+      // A rejected form field comes back as a list of problems, not a sentence.
+      detail = Array.isArray(body.detail)
+        ? body.detail.map((d: { msg: string }) => d.msg).join("; ")
+        : body.detail ?? detail;
     } catch {
       /* non-JSON error body */
     }
@@ -143,10 +178,12 @@ function shareOpts(token: string, init: RequestInit = {}): RequestInit {
 
 export const api = {
   // Auth
-  registrationOpen: () =>
-    request<{ open: boolean }>("/auth/registration").then((r) => r.open),
-  register: (username: string, password: string) =>
-    request("/auth/register", { method: "POST", ...jsonBody({ username, password }) }),
+  registration: () => request<import("../types").RegistrationStatus>("/auth/registration"),
+  register: (username: string, password: string, setupToken: string) =>
+    request("/auth/register", {
+      method: "POST",
+      ...jsonBody({ username, password, bootstrap_token: setupToken || null }),
+    }),
   login: (username: string, password: string) =>
     request<{ access_token: string; expires_in: number; username: string; is_admin: boolean }>(
       "/auth/login",
@@ -216,8 +253,8 @@ export const api = {
   // for a whole chart in one batch.
   listIndividuals: (treeId: string) =>
     request<import("../types").Individual[]>(`/api/trees/${treeId}/individuals`),
-  // Photo thumbnails keyed by id, for just the ids given (max 2,000 per call;
-  // ids without a photo are absent). A POST because a chart's worth of ids
+  // Photo thumbnails keyed by id, for just the ids given (ids without a
+  // photo are absent; too many at once is a 413 — see utils/photoCache). A POST because a chart's worth of ids
   // does not fit in a URL — it is a read.
   photos: (treeId: string, ids: string[]) =>
     request<Record<string, string>>(`/api/trees/${treeId}/photos`, {
@@ -237,11 +274,37 @@ export const api = {
       ...jsonBody(body),
     }),
   deleteIndividual: (treeId: string, id: string) =>
-    request<void>(`/api/trees/${treeId}/individuals/${id}`, { method: "DELETE" }),
-  mergeIndividual: (treeId: string, survivorId: string, duplicateId: string) =>
+    request<import("../types").Deletion>(`/api/trees/${treeId}/individuals/${id}`, {
+      method: "DELETE",
+    }),
+  /** Put back what a delete removed, given the undo_id it returned. */
+  restore: (treeId: string, undoId: string) =>
+    request<{ skipped: string[] }>(`/api/trees/${treeId}/restore/${undoId}`, { method: "POST" }),
+  /** Create a person already linked to an existing one, in one step. */
+  addRelative: (treeId: string, anchorId: string, body: import("../types").RelativeCreate) =>
+    request<{ person: import("../types").Individual; family_id: string }>(
+      `/api/trees/${treeId}/individuals/${anchorId}/relatives`,
+      { method: "POST", ...jsonBody(body) }
+    ),
+  /** `familyIds`: ALL of the person's families, first marriage first. */
+  setMarriageOrder: (treeId: string, personId: string, familyIds: string[]) =>
+    request<void>(`/api/trees/${treeId}/individuals/${personId}/marriage-order`, {
+      method: "PUT",
+      ...jsonBody({ family_ids: familyIds }),
+    }),
+  previewMerge: (treeId: string, survivorId: string, duplicateId: string) =>
+    request<import("../types").MergePreview>(
+      `/api/trees/${treeId}/individuals/${survivorId}/merge-preview/${duplicateId}`
+    ),
+  mergeIndividual: (
+    treeId: string,
+    survivorId: string,
+    duplicateId: string,
+    combine: import("../types").FamilyPair[]
+  ) =>
     request<void>(`/api/trees/${treeId}/individuals/${survivorId}/merge`, {
       method: "POST",
-      ...jsonBody({ duplicate_id: duplicateId }),
+      ...jsonBody({ duplicate_id: duplicateId, combine }),
     }),
 
   // Dismissed (not-a-duplicate) pairs
@@ -282,13 +345,15 @@ export const api = {
       method: "POST",
       ...jsonBody(body),
     }),
-  updateFamily: (treeId: string, id: string, body: Partial<import("../types").Family>) =>
+  updateFamily: (treeId: string, id: string, body: import("../types").FamilyUpdate) =>
     request<import("../types").Family>(`/api/trees/${treeId}/families/${id}`, {
       method: "PUT",
       ...jsonBody(body),
     }),
   deleteFamily: (treeId: string, id: string) =>
-    request<void>(`/api/trees/${treeId}/families/${id}`, { method: "DELETE" }),
+    request<import("../types").Deletion>(`/api/trees/${treeId}/families/${id}`, {
+      method: "DELETE",
+    }),
 
   // Visualization
   descendants: (treeId: string, individualId: string) =>
@@ -299,11 +364,6 @@ export const api = {
   // Sources & citations
   listSources: (treeId: string) =>
     request<import("../types").Source[]>(`/api/trees/${treeId}/sources`),
-  createSource: (treeId: string, body: Partial<import("../types").Source>) =>
-    request<import("../types").Source>(`/api/trees/${treeId}/sources`, {
-      method: "POST",
-      ...jsonBody(body),
-    }),
   deleteSource: (treeId: string, id: string) =>
     request<void>(`/api/trees/${treeId}/sources/${id}`, { method: "DELETE" }),
   listCitations: (treeId: string, individualId: string) =>
@@ -313,7 +373,10 @@ export const api = {
   createCitation: (
     treeId: string,
     individualId: string,
-    body: { source_id: string; page?: string | null; notes?: string | null }
+    body: ({ source_id: string } | { new_source: Partial<import("../types").Source> }) & {
+      page?: string | null;
+      notes?: string | null;
+    }
   ) =>
     request<import("../types").Citation>(
       `/api/trees/${treeId}/individuals/${individualId}/citations`,
@@ -323,10 +386,11 @@ export const api = {
     request<void>(`/api/trees/${treeId}/citations/${citationId}`, { method: "DELETE" }),
 
   // GEDCOM
-  importGedcom: async (treeId: string, file: File) => {
+  /** `force` imports a file this tree has already had. */
+  importGedcom: async (treeId: string, file: File, force = false) => {
     const form = new FormData();
     form.append("file", file);
-    return request<import("../types").ImportSummary>(`/api/trees/${treeId}/import`, {
+    return request<import("../types").ImportSummary>(`/api/trees/${treeId}/import${force ? "?force=true" : ""}`, {
       method: "POST",
       body: form,
     });

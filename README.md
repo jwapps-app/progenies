@@ -14,8 +14,12 @@ Tailwind CSS · D3.js · Docker Compose
 
 ```bash
 cp .env.example .env
+echo "SECRET_KEY=$(openssl rand -hex 32)" >> .env
 docker compose up --build
 ```
+
+The second line gives this copy its own signing key; the server refuses to
+start without one.
 
 | Service  | URL                          |
 |----------|------------------------------|
@@ -47,18 +51,19 @@ the tunnel only ever points at one port; the database is never published.
 ### Environment
 
 Set these in Portainer's stack editor (or a `.env` next to the compose file).
-Everything not marked required has a default that matches the previous
-release, so an existing stack keeps working until you opt in.
+Everything not marked required has a default, so an existing stack keeps
+working without changes.
 
 | Variable | Required | What it does |
 |---|---|---|
 | `SECRET_KEY` | yes | JWT signing key. `openssl rand -hex 32`. |
 | `POSTGRES_PASSWORD` | yes | Database password for this instance. |
-| `BOOTSTRAP_TOKEN` | strongly recommended | When set, creating the **first** user account requires this value; without it, whoever reaches the register page first owns the instance. `openssl rand -hex 16`. Only matters until the first account exists — after that it can stay set or be removed. |
+| `BOOTSTRAP_TOKEN` | to set up a new instance | The setup page asks for this value before it creates the **first** account, the administrator; without it set, no account can be created. `openssl rand -hex 16`. Only matters until the first account exists — after that it can stay set or be removed. |
 | `DATA_PATH` | strongly recommended | **Absolute** host folder for the database files and backups, e.g. `/volume1/docker/progenies`. See *Data and backups*. |
 | `HTTP_PORT` | no | Host port for the web app (default `8080`; the reference setup uses `8091`). |
 | `HTTP_BIND` | no | Host interface the web port binds to (default `0.0.0.0`). Only set it to `127.0.0.1` when `cloudflared` runs on the same machine AND the tunnel already targets `127.0.0.1` — see *Tunnel and client addresses*. |
 | `FORWARDED_ALLOW_IPS` | no | Sources the backend trusts for `X-Forwarded-For` / `X-Forwarded-Proto` (default `172.16.0.0/12,10.0.0.0/8`). See below. |
+| `TRUSTED_PROXIES` | no | The machine `cloudflared` runs on, as the web container sees it (addresses or CIDR ranges, comma-separated). Default: every private range. See below. |
 | `IMAGE_TAG` | no | Image tag to run (default `latest`). CI also tags every image with its git SHA, so a bad deploy rolls back by pinning `IMAGE_TAG` to the last good SHA. |
 | `APP_NAME` | no | API display name. The web bundle's name is baked in at build time and is not affected. |
 
@@ -68,9 +73,10 @@ Behind the tunnel every request reaches nginx from `cloudflared`'s address,
 so without help the app would see one client — and per-client limits (login
 throttling, the share-link rate limit) would throttle everyone together.
 nginx therefore recovers the real address from Cloudflare's
-`CF-Connecting-IP` header, but **only when the connection came from a
-private range** — Docker's (`172.16.0.0/12`, `10.0.0.0/8`), the LAN
-(`192.168.0.0/16`), or loopback — i.e. from a machine you control. It then
+`CF-Connecting-IP` header, but **only when the connection came from
+`TRUSTED_PROXIES`** — unless you set it, any private range: Docker's
+(`172.16.0.0/12`, `10.0.0.0/8`), the LAN (`192.168.0.0/16`), or loopback,
+i.e. a machine you control. It then
 sets `X-Forwarded-For` / `X-Forwarded-Proto` for the backend (overwriting
 anything inbound), and the backend honours those headers only from
 `FORWARDED_ALLOW_IPS`, which defaults to the Docker ranges.
@@ -97,7 +103,12 @@ Where `cloudflared` runs decides one setting:
 With the port open to the LAN (the first case), a LAN device could send its
 own `CF-Connecting-IP` and be treated as that address for the per-IP rate
 limits only — the per-account login throttle still applies. On a home
-network that is an acceptable trade; the firewall rule above removes it.
+network that is an acceptable trade. The firewall rule above removes it, and
+so does setting `TRUSTED_PROXIES` to the `cloudflared` host's address alone.
+Afterwards open the site through the tunnel and look at the web container's
+log again: if it now shows that one address for every visitor, Docker is
+presenting the connection under a different address (often its own gateway,
+`172.x.0.1`) — use the address in the log, or unset the variable.
 
 `FORWARDED_ALLOW_IPS` trusts the whole stack network, which includes the
 `db-backup` sidecar as well as nginx; that sidecar has no route to the
@@ -140,6 +151,10 @@ docker exec -i <db> psql -U progenies -d restore_drill -c 'SELECT count(*) FROM 
 docker exec -i <db> psql -U progenies -d postgres -c 'DROP DATABASE restore_drill;'
 ```
 
+Deleted people and marriages are kept for a day so that **Undo** can put them
+back, then erased for good the next time something is deleted. Backups made in
+the meantime contain them, and keep them until the backup is rotated out.
+
 A count that matches what the app shows is a good backup. For a real
 restore, do the same into the live database name after stopping `backend`.
 
@@ -151,10 +166,19 @@ access logs, referrers and proxy logs. Old `/share/<token>` links keep working:
 the app redirects them to the new form on first open, and nginx redacts the
 token from its log for that one request.
 
+### GEDCOM limits
+
+A file is checked in full before anything is saved. A name, date or place too
+long for its field is shortened, with the full text moved to the person's
+notes. Notes over 65,536 characters refuse the whole file, naming the record.
+Links that cannot be true, such as someone being their own ancestor, are left
+out and listed as warnings. Photos are not part of an export: keep the
+database backups if you need them.
+
 ### Upgrading to this version
 
-1. Set the new environment variables in the stack: `BOOTSTRAP_TOKEN` and
-   `DATA_PATH` (absolute). Do NOT set `HTTP_BIND` unless you have read *Tunnel
+1. Set the new environment variables in the stack: `DATA_PATH` (absolute) and,
+   only if nobody has an account yet, `BOOTSTRAP_TOKEN`. Do NOT set `HTTP_BIND` unless you have read *Tunnel
    and client addresses* — in most setups it stays unset.
    `FORWARDED_ALLOW_IPS` can stay at its default.
 2. If you are moving `DATA_PATH` from Portainer's volume to a real folder,
@@ -211,11 +235,26 @@ frontend brand strings live in [`frontend/src/branding.ts`](frontend/src/brandin
 
 ```bash
 # Backend (needs a Postgres on DATABASE_URL)
-cd backend && pip install -r requirements.txt && uvicorn main:app --reload
+cd backend && pip install -r requirements.txt
+export DATABASE_URL=postgresql://postgres:postgres@localhost:5432/genealogy
+export SECRET_KEY=$(openssl rand -hex 32)
+export ALLOW_OPEN_BOOTSTRAP=true COOKIE_SECURE=false CORS_ORIGINS=http://localhost:5173
+uvicorn main:app --reload
 
 # Frontend
 cd frontend && npm install && npm run dev
 ```
+
+### Tests
+
+```bash
+cd backend && pip install -r requirements-dev.txt && python -m pytest tests -q
+cd frontend && npm run lint && npx tsc --noEmit && npm test
+```
+
+The backend tests use the server in `DATABASE_URL` but never the database it
+names: each run creates its own `progenies_test_…` database and drops it at the
+end. The role needs permission to create databases.
 
 ## License
 

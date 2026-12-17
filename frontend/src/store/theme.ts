@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { storage } from "../utils/storage";
 
 export type Theme = "light" | "dark";
 
@@ -11,7 +12,7 @@ function systemPrefersDark(): boolean {
 /** Resolve the initial theme: an explicit saved choice wins, else follow the OS.
  * Must match the inline pre-paint script in index.html. */
 function initialTheme(): Theme {
-  const saved = localStorage.getItem(KEY);
+  const saved = storage.get(KEY);
   if (saved === "light" || saved === "dark") return saved;
   return systemPrefersDark() ? "dark" : "light";
 }
@@ -34,7 +35,7 @@ export const useTheme = create<ThemeState>((set, get) => ({
   theme: initialTheme(),
   toggle: () => get().setTheme(get().theme === "dark" ? "light" : "dark"),
   setTheme: (theme) => {
-    localStorage.setItem(KEY, theme);
+    storage.set(KEY, theme);
     applyTheme(theme);
     set({ theme });
   },

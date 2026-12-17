@@ -127,11 +127,17 @@ def test_family_child_relation(client, admin):
     fam = r.json()
     assert fam["children"][0]["relation"] == "adopted"
     # Change the relation via family update.
+    before = [dict(c) for c in fam["children"]]
     fam["children"][0]["relation"] = "step"
     r = client.put(
         f"/api/trees/{tree}/families/{fam['id']}",
         headers=admin,
-        json={"husband_id": ids["Dad"], "wife_id": ids["Mom"], "children": fam["children"]},
+        json={
+            "husband_id": ids["Dad"],
+            "wife_id": ids["Mom"],
+            "children": fam["children"],
+            "expected": {"children": before},
+        },
     )
     assert r.status_code == 200 and r.json()["children"][0]["relation"] == "step"
 
@@ -205,7 +211,7 @@ def test_list_individuals_omits_photos_by_default(client, admin):
     r = client.post(
         f"/api/trees/{tree}/individuals",
         headers=admin,
-        json={"given_name": "Pic", "photo_url": "data:image/jpeg;base64,QUJD"},
+        json={"given_name": "Pic", "photo_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="},
     )
     pid = r.json()["id"]
     listed = client.get(f"/api/trees/{tree}/individuals", headers=admin).json()
@@ -240,7 +246,7 @@ def test_merge_fills_fields_and_keeps_children(client, admin):
             "surname": "Smith",
             "nickname": "Jack",
             "married_name": "Smythe",
-            "photo_url": "data:image/jpeg;base64,QUJD",
+            "photo_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
         }
     )
     kid = mk({"given_name": "Kid"})
@@ -283,7 +289,7 @@ def test_public_share_link_omits_sensitive_fields(client, admin):
             "birth_place": "Hidden Village",
             "death_place": "Hidden Town",
             "gedcom_xref": "@I42@",
-            "photo_url": "data:image/jpeg;base64,QUJD",
+            "photo_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
         },
     )
     assert r.status_code == 201, r.text

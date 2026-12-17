@@ -10,6 +10,12 @@ import {
   setupChartViewport,
 } from "./chartCard";
 import type { CardSize, Palette } from "./chartCard";
+import {
+  cardLabel,
+  rememberChartFocus,
+  setupChartKeyboard,
+  type ChartControl,
+} from "./chartKeyboard";
 
 interface Props {
   root: AncestorNode;
@@ -65,6 +71,7 @@ export default function AncestorChart({ root, onSelect, theme, highlightIds }: P
     const svgEl = svgRef.current;
     if (!svgEl) return;
     const svg = d3.select(svgEl);
+    rememberChartFocus(svgEl);
     svg.selectAll("*").remove();
     const P = readPalette(svgEl);
     paletteRef.current = P;
@@ -117,6 +124,7 @@ export default function AncestorChart({ root, onSelect, theme, highlightIds }: P
 
     // Nodes.
     const nodeLayer = g.append("g");
+    const controls: ChartControl[] = [];
     for (const n of nodes) {
       const clickable = !n.data.is_unknown;
       const gBox = nodeLayer
@@ -128,6 +136,14 @@ export default function AncestorChart({ root, onSelect, theme, highlightIds }: P
           if (clickable) onSelect(n.data.id);
         });
       drawCard(gBox, n.data, P);
+      controls.push({
+        el: gBox.node()!,
+        x: sx(n),
+        y: sy(n),
+        label: cardLabel(n.data),
+        key: n.data.id,
+        activate: clickable ? () => onSelect(n.data.id) : undefined,
+      });
       const entry = { el: gBox, size: cardSize(n.data) };
       const arr = nodeByPerson.current.get(n.data.id);
       if (arr) arr.push(entry);
@@ -159,6 +175,8 @@ export default function AncestorChart({ root, onSelect, theme, highlightIds }: P
       key: root.id,
     });
 
+    setupChartKeyboard(svgEl, vp.zoom, controls, root.id);
+
     return vp.cleanup;
     // theme is a full-redraw dependency ON PURPOSE (a rare user action): colors
     // are written as literal attributes rather than CSS var references so the
@@ -170,7 +188,6 @@ export default function AncestorChart({ root, onSelect, theme, highlightIds }: P
   // groups — no re-layout, no O(n) DOM rebuild.
   useEffect(() => {
     applyHighlights();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [highlightIds]);
 
   return <svg ref={svgRef} className="h-full w-full" />;

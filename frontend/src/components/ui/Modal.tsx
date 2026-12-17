@@ -1,4 +1,4 @@
-import { ReactNode, useEffect, useRef } from "react";
+import { ReactNode, useEffect, useId, useRef } from "react";
 
 interface Props {
   title: string;
@@ -6,22 +6,47 @@ interface Props {
   children: ReactNode;
 }
 
-/** A simple centered modal dialog with a backdrop. Closes on backdrop click or Esc. */
+const FOCUSABLE =
+  'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], summary, [tabindex]:not([tabindex="-1"])';
+
+/** A simple centered modal dialog with a backdrop. Closes on backdrop click or
+ * Esc. Keyboard focus moves in on open, stays in, and returns on close. */
 export default function Modal({ title, onClose, children }: Props) {
   const panelRef = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  // Read while rendering: by the time effects run, a field with autoFocus
+  // inside the dialog may already have taken focus.
+  const opener = useRef(document.activeElement);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
+      if (e.key !== "Tab" || !panelRef.current) return;
+      const panel = panelRef.current;
+      // Hidden controls (a collapsed section, a file input) can't take focus.
+      const stops = [...panel.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
+        (el) => el.getClientRects().length > 0
+      );
+      const first = stops[0];
+      const last = stops[stops.length - 1];
+      const active = document.activeElement;
+      const outside = !panel.contains(active) || active === panel;
+      if (e.shiftKey ? outside || active === first : outside || active === last) {
+        e.preventDefault();
+        (e.shiftKey ? last : first)?.focus();
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
-  // Move focus into the dialog on open, so keyboard and screen-reader users
-  // land in it instead of staying on the control that opened it.
   useEffect(() => {
-    panelRef.current?.focus();
+    const panel = panelRef.current;
+    const returnTo = opener.current;
+    if (panel && !panel.contains(document.activeElement)) panel.focus();
+    return () => {
+      if (returnTo instanceof HTMLElement && returnTo.isConnected) returnTo.focus();
+    };
   }, []);
 
   return (
@@ -33,12 +58,15 @@ export default function Modal({ title, onClose, children }: Props) {
         ref={panelRef}
         role="dialog"
         aria-modal="true"
+        aria-labelledby={titleId}
         tabIndex={-1}
         className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl bg-white p-6 shadow-xl outline-none dark:bg-slate-800"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="mb-4 flex items-center justify-between">
-          <h2 className="text-lg font-semibold text-brand dark:text-brand-soft">{title}</h2>
+          <h2 id={titleId} className="text-lg font-semibold text-brand dark:text-brand-soft">
+            {title}
+          </h2>
           <button
             type="button"
             onClick={onClose}

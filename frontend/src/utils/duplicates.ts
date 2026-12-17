@@ -11,30 +11,30 @@ function normName(p: Individual): string {
   return [p.given_name, p.surname].filter(Boolean).join(" ").toLowerCase().trim();
 }
 
-// BC-aware, shared with the warnings engine and birth-order sorting.
-const year = yearOf;
-
 /**
  * Find likely duplicate individuals: same name (given + surname) with compatible
  * birth years (equal, or at least one unknown). Conservative — placeholder
  * "unknown" people are skipped.
  */
 export function findDuplicates(individuals: Individual[]): DuplicatePair[] {
-  const byName = new Map<string, Individual[]>();
+  // Years are worked out once per person here, not once per pair below.
+  const byName = new Map<string, { person: Individual; year: number | null }[]>();
   for (const p of individuals) {
     if (p.is_unknown) continue;
     const n = normName(p);
     if (!n || n === "unknown") continue;
-    (byName.get(n) ?? byName.set(n, []).get(n)!).push(p);
+    const entry = { person: p, year: yearOf(p.birth_date) };
+    (byName.get(n) ?? byName.set(n, []).get(n)!).push(entry);
   }
   const pairs: DuplicatePair[] = [];
   for (const group of byName.values()) {
     if (group.length < 2) continue;
     for (let i = 0; i < group.length; i++) {
       for (let j = i + 1; j < group.length; j++) {
-        const ya = year(group[i].birth_date);
-        const yb = year(group[j].birth_date);
-        if (ya === null || yb === null || ya === yb) pairs.push({ a: group[i], b: group[j] });
+        const ya = group[i].year;
+        const yb = group[j].year;
+        if (ya === null || yb === null || ya === yb)
+          pairs.push({ a: group[i].person, b: group[j].person });
       }
     }
   }

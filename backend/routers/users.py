@@ -7,14 +7,15 @@ and delete accounts (never their own — so an instance can't lock itself out).
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import delete, select
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from auth.deps import get_admin_user, get_current_user
+from auth.router import lock_user, revoke_all_sessions
 from auth.security import hash_password
 from database import get_db
-from models import RefreshSession, User
+from models import User
 from schemas import PasswordReset, UserCreate, UserDirectoryOut, UserOut
 
 router = APIRouter(prefix="/api/users", tags=["users"])
@@ -76,13 +77,13 @@ def reset_password(
     _admin: User = Depends(get_admin_user),
     db: Session = Depends(get_db),
 ) -> None:
-    user = _require_user(db, user_id)
-    user.password_hash = hash_password(payload.password)
-    # Revoke every outstanding token — a reset must end old sessions. The
-    # version bump kills access tokens; dropping the session rows retires the
-    # refresh cookies on every device (see models.RefreshSession).
-    user.token_version += 1
-    db.execute(delete(RefreshSession).where(RefreshSession.user_id == user.id))
+    new_hash = hash_password(payload.password)  # slow; done before taking the lock
+    user = lock_user(db, user_id)
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    user.password_hash = new_hash
+    # A reset must end old sessions, including any being issued right now.
+    revoke_all_sessions(db, user)
     db.commit()
 
 

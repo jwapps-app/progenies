@@ -8,6 +8,7 @@ export interface PersonFields {
   middle_name: string;
   surname: string;
   married_name: string;
+  name_suffix: string;
   nickname: string;
   sex: "M" | "F" | "U";
   birth_date: string;
@@ -32,6 +33,7 @@ function toFields(initial?: Partial<Individual>): PersonFields {
     middle_name: initial?.middle_name ?? "",
     surname: initial?.surname ?? "",
     married_name: initial?.married_name ?? "",
+    name_suffix: initial?.name_suffix ?? "",
     nickname: initial?.nickname ?? "",
     sex: (initial?.sex as "M" | "F" | "U") ?? "U",
     birth_date: initial?.birth_date ?? "",
@@ -220,10 +222,21 @@ export default function PersonForm({ initial, submitLabel, busy, onSubmit }: Pro
         </label>
       </div>
 
-      <div className="grid grid-cols-2 gap-3">
+      <div className="grid grid-cols-3 gap-3">
         <label className="block">
           <span className="mb-1 block h-6 leading-6 text-xs font-medium text-gray-600 dark:text-slate-300">
-            Nickname <span className="text-gray-400">(optional)</span>
+            Suffix
+          </span>
+          <input
+            value={fields.name_suffix}
+            onChange={(e) => update("name_suffix", e.target.value)}
+            placeholder="e.g. Jr."
+            className={inputClass}
+          />
+        </label>
+        <label className="block">
+          <span className="mb-1 block h-6 leading-6 text-xs font-medium text-gray-600 dark:text-slate-300">
+            Nickname
           </span>
           <input
             value={fields.nickname}
@@ -319,6 +332,7 @@ export function fieldsToPayload(fields: PersonFields): Partial<Individual> {
     middle_name: blankToNull(fields.middle_name),
     surname: blankToNull(fields.surname),
     married_name: blankToNull(fields.married_name),
+    name_suffix: blankToNull(fields.name_suffix),
     nickname: blankToNull(fields.nickname),
     sex: fields.sex,
     birth_date: blankToNull(fields.birth_date),

@@ -32,8 +32,10 @@ services:
       APP_NAME: ${APP_NAME:-Progenies}
       DATABASE_URL: ${DATABASE_URL:-postgresql://kindred:kindred@db:5432/genealogy}
       SECRET_KEY: ${SECRET_KEY:-change-me-in-production}
-      # Empty in dev: first registration needs no token. Set on any
-      # internet-facing deploy (see docker-compose.prod.yml).
+      # Dev-only: create the first account without a setup token. Production
+      # doesn't set this, so there BOOTSTRAP_TOKEN is needed (see
+      # docker-compose.prod.yml). A token set here is still asked for.
+      ALLOW_OPEN_BOOTSTRAP: "true"
       BOOTSTRAP_TOKEN: ${BOOTSTRAP_TOKEN:-}
       ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-60}
       REFRESH_TOKEN_EXPIRE_DAYS: ${REFRESH_TOKEN_EXPIRE_DAYS:-30}

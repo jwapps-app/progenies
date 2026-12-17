@@ -14,7 +14,6 @@ owner hands out carries the token in the fragment (/share#token), which the
 browser never sends to any server; the SPA lifts it out and sends it here as
 a header.
 """
-import time
 import uuid
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
@@ -32,6 +31,8 @@ from schemas import (
     PublicIndividualOut,
     TreeNode,
 )
+from services import rate_limit
+from services.deep_json import chart_response
 
 router = APIRouter(prefix="/public", tags=["public"])
 
@@ -39,15 +40,8 @@ SHARE_TOKEN_HEADER = "X-Share-Token"
 
 # Per-IP rate limit for the unauthenticated share surface. These routes run
 # recursive tree traversals, so an open loop against them is the cheapest DoS.
-# In-memory sliding window, per-process (resets on restart) — enough for a
-# self-hosted single-host deployment without adding a dependency.
-_PUBLIC_HITS: dict[str, list[float]] = {}
 _RATE_WINDOW = 60.0
 _RATE_MAX = 120  # requests per IP per window
-# Opportunistic GC threshold: past this many keys, expired entries are swept.
-# Without it, every IP ever seen keeps an entry forever — attacker-growable
-# memory on an unauthenticated surface (rotate source IPs).
-_RATE_SWEEP_AT = 1024
 
 # The chart routes are the expensive ones on this unauthenticated surface, so
 # they run under a tighter per-statement cap than the engine-wide default
@@ -56,29 +50,13 @@ _RATE_SWEEP_AT = 1024
 _PUBLIC_CHART_STATEMENT_TIMEOUT_MS = 10000
 
 
-def _sweep_public_hits(now: float) -> None:
-    """Drop every key whose newest hit is outside the window. Timestamps are
-    appended in order, so the last one is the newest."""
-    for key in [
-        k for k, ts in _PUBLIC_HITS.items() if not ts or now - ts[-1] >= _RATE_WINDOW
-    ]:
-        del _PUBLIC_HITS[key]
-
-
-def _rate_limit(request: Request) -> None:
-    key = request.client.host if request.client else "unknown"
-    now = time.monotonic()
-    if len(_PUBLIC_HITS) >= _RATE_SWEEP_AT:
-        _sweep_public_hits(now)
-    hits = [t for t in _PUBLIC_HITS.get(key, []) if now - t < _RATE_WINDOW]
-    if len(hits) >= _RATE_MAX:
-        _PUBLIC_HITS[key] = hits
+def _rate_limit(request: Request, db: Session) -> None:
+    key = f"public:{request.client.host if request.client else 'unknown'}"
+    if rate_limit.hit(db, [key], _RATE_WINDOW)[key] > _RATE_MAX:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Too many requests — slow down",
         )
-    hits.append(now)
-    _PUBLIC_HITS[key] = hits
 
 
 class PublicTreeOut(BaseModel):
@@ -91,7 +69,7 @@ def get_shared_tree(
     token: str | None = Header(default=None, alias=SHARE_TOKEN_HEADER),
     db: Session = Depends(get_db),
 ) -> FamilyTree:
-    _rate_limit(request)
+    _rate_limit(request, db)
     if not token:
         # Distinct from the 404 below: the caller sent no credential at all
         # (an old path-style client, or a hand-typed URL), not a wrong one.
@@ -153,9 +131,9 @@ def public_descendants(
     individual_id: uuid.UUID,
     tree: FamilyTree = Depends(get_shared_tree),
     db: Session = Depends(get_db),
-) -> DescendantNode:
+) -> Response:
     _tighten_statement_timeout(db)
-    return build_descendants(db, tree, individual_id)
+    return chart_response(build_descendants(db, tree, individual_id))
 
 
 @router.get("/ancestors/{individual_id}", response_model=TreeNode)
@@ -163,9 +141,9 @@ def public_ancestors(
     individual_id: uuid.UUID,
     tree: FamilyTree = Depends(get_shared_tree),
     db: Session = Depends(get_db),
-) -> TreeNode:
+) -> Response:
     _tighten_statement_timeout(db)
-    return build_ancestors(db, tree, individual_id)
+    return chart_response(build_ancestors(db, tree, individual_id))
 
 
 @router.post("/photos", response_model=dict[str, str])

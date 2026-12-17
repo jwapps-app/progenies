@@ -1,6 +1,6 @@
 import { ChangeEvent, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { api } from "../api/client";
+import { api, ApiError, isFinal } from "../api/client";
 import DescendantPyramid, {
   type MagnifyMode,
 } from "../components/visualizations/DescendantPyramid";
@@ -13,11 +13,22 @@ import { buildParentMap, describeRelationship, relationshipPath } from "../utils
 import { findWarnings } from "../utils/warnings";
 import { exportChartPng } from "../utils/exportImage";
 import { findDuplicates, personSummary } from "../utils/duplicates";
+import { primaryParentFamilies, relationRank } from "../utils/families";
 import { yearOf } from "../utils/gedcomDate";
 import PersonForm, { PersonFields, fieldsToPayload } from "../components/PersonForm";
+import MergeDialog from "../components/tree/MergeDialog";
 import SourcesSection from "../components/tree/SourcesSection";
 import StatsPanel from "../components/tree/StatsPanel";
-import type { AncestorNode, ChildRef, Family, ImportSummary, Individual, TreeNode } from "../types";
+import type {
+  AncestorNode,
+  ChildRef,
+  Family,
+  FamilyPair,
+  ImportSummary,
+  Individual,
+  RelativeCreate,
+  TreeNode,
+} from "../types";
 import { displayName } from "../types";
 import {
   effectiveOrientation,
@@ -45,7 +56,24 @@ interface FamilyForm {
   married_place: string;
   divorced_date: string;
 }
-type UndoEntry = { label: string; run: () => Promise<unknown> };
+/** `run` reverses a change. It resolves to anything that could not be put back. */
+interface UndoEntry {
+  label: string;
+  run: () => Promise<string[]>;
+}
+
+/** A loaded chart. `of` is the tree and person it shows; `version` is the
+ * reload it was fetched in. */
+interface Loaded<T> {
+  of: string;
+  version: number;
+  root: T;
+}
+interface Charts {
+  descendants: Loaded<TreeNode> | null;
+  ancestors: Loaded<AncestorNode> | null;
+}
+const NO_CHARTS: Charts = { descendants: null, ancestors: null };
 
 /** Best-effort birth year from a free-text date. Delegates to the shared
  * BC-aware parser — the old local version grabbed the FIRST digit run, which
@@ -71,11 +99,16 @@ export default function TreeViewPage() {
   const [families, setFamilies] = useState<Family[]>([]);
   const [rootId, setRootId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [treeData, setTreeData] = useState<TreeNode | null>(null);
-  const [ancestorData, setAncestorData] = useState<AncestorNode | null>(null);
+  // Each chart is stored WITH what it was loaded for, so "is this the one that
+  // was asked for?" can't be answered from a record that has drifted from it.
+  const [charts, setCharts] = useState<Charts>(NO_CHARTS);
+  const [chartError, setChartError] = useState<string | null>(null);
+  const [chartAttempt, setChartAttempt] = useState(0);
   const [viewMode, setViewMode] = useState<"descendants" | "ancestors">("descendants");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  // What the last undo could not put back.
+  const [undoGaps, setUndoGaps] = useState<string[]>([]);
   // This user's access to the tree: "owner" | "editor" | "viewer". A "viewer"
   // (read-only collaborator) sees the tree but every editing control is hidden.
   // Defaults to "viewer" (fail closed) until getTree reports the real role —
@@ -133,30 +166,71 @@ export default function TreeViewPage() {
   });
 
   const [modal, setModal] = useState<ModalKind>(null);
+  // The merge being reviewed.
+  const [merge, setMerge] = useState<{ survivorId: string; duplicateId: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [childFamilyChoice, setChildFamilyChoice] = useState<string>("new");
   const [childRelation, setChildRelation] = useState<string>("biological");
   // Undo stack — each entry knows how to reverse the change that pushed it.
   const [undoStack, setUndoStack] = useState<UndoEntry[]>([]);
 
-  function pushUndo(label: string, run: () => Promise<unknown>) {
-    setUndoStack((s) => [...s.slice(-19), { label, run }]);
+  /**
+   * Make one change: hold the buttons, reload, then offer to undo it. Resolves
+   * to false, with the reason on screen, if it didn't happen.
+   */
+  async function save<T>(
+    failure: string,
+    change: (treeId: string) => Promise<T>,
+    undo?: (result: T) => UndoEntry
+  ): Promise<{ result: T } | false> {
+    if (!treeId) return false;
+    const tid = treeId;
+    setBusy(true);
+    setError(null);
+    setUndoGaps([]);
+    try {
+      const result = await change(tid);
+      if (treeIdRef.current !== tid) return false; // moved on to another tree
+      await reload();
+      if (undo) {
+        const entry = undo(result);
+        setUndoStack((s) => [...s.slice(-19), entry]);
+      }
+      return { result };
+    } catch (err) {
+      if (treeIdRef.current !== tid) return false;
+      // Refused because the tree has moved on: show how it stands now.
+      if (err instanceof ApiError && err.status === 409) await reload();
+      setError(err instanceof Error ? err.message : failure);
+      return false;
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function handleUndo() {
     const entry = undoStack[undoStack.length - 1];
     if (!entry || !treeId) return;
+    const tid = treeId;
     setBusy(true);
     setError(null);
+    setUndoGaps([]);
+    const drop = () => setUndoStack((s) => s.filter((e) => e !== entry));
     try {
-      await entry.run();
-      setUndoStack((s) => s.slice(0, -1));
+      const gaps = await entry.run();
+      if (treeIdRef.current !== tid) return;
+      drop();
+      setUndoGaps(gaps);
       await reload();
     } catch (err) {
+      if (treeIdRef.current !== tid) return;
+      // Keep the entry if trying again could work (the connection dropped);
+      // let go of it if the server said no, so it can't block the ones below.
+      if (isFinal(err)) {
+        drop();
+        await reload();
+      }
       setError(err instanceof Error ? `Undo failed: ${err.message}` : "Undo failed");
-      // Drop the failed entry (e.g. it referenced a person recreated under a
-      // new id) so undo doesn't wedge on it forever.
-      setUndoStack((s) => s.slice(0, -1));
     } finally {
       setBusy(false);
     }
@@ -202,25 +276,16 @@ export default function TreeViewPage() {
     }
   }
 
-  // Merge `duplicateId` into `survivorId` (combines families, children, details).
-  async function handleMerge(survivorId: string, duplicateId: string) {
-    if (!treeId) return;
-    const sName = displayName(personById.get(survivorId));
-    const dName = displayName(personById.get(duplicateId));
-    if (!confirm(`Merge ${dName} into ${sName}? ${dName}'s relationships move to ${sName}, and ${dName} is deleted. This can't be undone.`))
-      return;
-    setBusy(true);
-    setError(null);
-    try {
-      await api.mergeIndividual(treeId, survivorId, duplicateId);
-      if (rootId === duplicateId) setRootId(survivorId);
-      if (selectedId === duplicateId) setSelectedId(survivorId);
-      await reload();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to merge");
-    } finally {
-      setBusy(false);
-    }
+  async function handleMerge(combine: FamilyPair[]) {
+    if (!merge) return;
+    const { survivorId, duplicateId } = merge;
+    await save("Failed to merge", async (tid) => {
+      await api.mergeIndividual(tid, survivorId, duplicateId, combine);
+      // Before the reload, which would drop a root that no longer exists.
+      setRootId((r) => (r === duplicateId ? survivorId : r));
+      setSelectedId((s) => (s === duplicateId ? survivorId : s));
+    });
+    setMerge(null); // back to the list of duplicates
   }
 
   // Guards a slow response from a previous tree landing after a URL switch.
@@ -230,7 +295,7 @@ export default function TreeViewPage() {
   // card was ~20x the size without). They're fetched in one batch per chart
   // and attached to the nodes; cached per tree, so re-rooting only asks for
   // ids not seen yet.
-  const loadPhotos = usePhotoCache(treeId, (ids) => api.photos(treeIdRef.current!, ids));
+  const photos = usePhotoCache(treeId ?? "", api.photos);
 
   async function loadData(initial = false) {
     if (!treeId) return;
@@ -245,8 +310,11 @@ export default function TreeViewPage() {
         api.listFamilies(tid),
       ]);
       if (treeIdRef.current !== tid) return; // stale response for another tree
+      photos.sync(inds); // before the charts ask for photos again
       setIndividuals(inds);
       setFamilies(fams);
+      // Deleted, by this user (an undone "add" included) or another.
+      setSelectedId((s) => (inds.some((i) => i.id === s) ? s : null));
     } catch (err) {
       if (treeIdRef.current === tid)
         setError(err instanceof Error ? err.message : "Failed to load tree data");
@@ -261,6 +329,10 @@ export default function TreeViewPage() {
     setSelectedId(null);
     setRootId(null);
     setUndoStack([]);
+    setUndoGaps([]);
+    setMerge(null);
+    setModal(null);
+    setCharts(NO_CHARTS);
     setError(null);
     setSummary(null);
     setIndividuals([]);
@@ -303,72 +375,66 @@ export default function TreeViewPage() {
     }
   }, [individuals, families, rootId]);
 
-  // The current root's parent (for the "up a level" button), preferring the
-  // bloodline parent already shown when possible.
-  const rootParentId = rootId ? parentOf(rootId, families) : null;
+  // Everyone's parents, for "up a level" and for expanding a spouse's ancestry.
+  const parentFamilies = useMemo(() => primaryParentFamilies(families), [families]);
+  const parentOf = (personId: string): string | null => {
+    const family = parentFamilies.get(personId);
+    return family?.husband_id ?? family?.wife_id ?? null;
+  };
+  const rootParentId = rootId ? parentOf(rootId) : null;
 
-  // What each cached chart was fetched for ("rootId:reloadKey") — lets a
-  // view-mode toggle reuse the data already in state instead of refetching it.
-  const treeDataFor = useRef<string | null>(null);
-  const ancestorDataFor = useRef<string | null>(null);
+  // The chart to show is the one loaded for this tree and person. After an edit
+  // it stays up while its replacement loads, so pan and zoom survive.
+  const wanted = `${treeId}:${rootId}`;
+  const descendantChart = charts.descendants?.of === wanted ? charts.descendants.root : null;
+  const ancestorChart = charts.ancestors?.of === wanted ? charts.ancestors.root : null;
+  const fresh = charts[viewMode]?.of === wanted && charts[viewMode]?.version === reloadKey;
 
-  // Fetch the chart data for the current view (descendants or ancestors) whenever
-  // the root, view mode, or data changes.
   useEffect(() => {
-    if (!treeId || !rootId) {
-      setTreeData(null);
-      setAncestorData(null);
-      treeDataFor.current = null;
-      ancestorDataFor.current = null;
-      return;
-    }
-    // Drop a chart fetched for a DIFFERENT root, so the previous root's tree
-    // doesn't stay on screen while the new one loads.
-    setTreeData((d) => (d && d.id !== rootId ? null : d));
-    setAncestorData((d) => (d && d.id !== rootId ? null : d));
-    const want = `${rootId}:${reloadKey}`;
-    if ((viewMode === "ancestors" ? ancestorDataFor.current : treeDataFor.current) === want) {
-      return; // this root's data for this mode is already in state
-    }
+    if (!treeId || !rootId || fresh) return;
     let cancelled = false;
-    const onErr = (err: unknown) =>
-      !cancelled && setError(err instanceof Error ? err.message : "Failed to load chart");
+    setChartError(null);
     // Cached photos attach before the chart goes into state; any the batch
     // fetch adds afterwards re-render it via a shallow clone of the same root
     // object — same root id, so the chart keeps its pan/zoom instead of
-    // refitting, and no second fetch of the tree. The clone only lands while
-    // that exact object is still what's in state.
-    if (viewMode === "ancestors") {
-      api
-        .ancestors(treeId, rootId)
-        .then((d) => {
-          if (cancelled) return;
-          ancestorDataFor.current = want;
-          const pending = loadPhotos(d);
-          setAncestorData(d);
-          void pending.then((added) => {
-            if (added) setAncestorData((cur) => (cur === d ? { ...d } : cur));
+    // refitting. The clone only lands while that exact object is in state.
+    const request =
+      viewMode === "ancestors"
+        ? api.ancestors(treeId, rootId).then((root) => {
+            if (cancelled) return;
+            const loaded = { of: wanted, version: reloadKey, root };
+            const pending = photos.load(root);
+            setCharts((c) => ({ ...c, ancestors: loaded }));
+            void pending.then((added) => {
+              if (added)
+                setCharts((c) =>
+                  c.ancestors === loaded
+                    ? { ...c, ancestors: { ...loaded, root: { ...root } } }
+                    : c
+                );
+            });
+          })
+        : api.descendants(treeId, rootId).then((root) => {
+            if (cancelled) return;
+            const loaded = { of: wanted, version: reloadKey, root };
+            const pending = photos.load(root);
+            setCharts((c) => ({ ...c, descendants: loaded }));
+            void pending.then((added) => {
+              if (added)
+                setCharts((c) =>
+                  c.descendants === loaded
+                    ? { ...c, descendants: { ...loaded, root: { ...root } } }
+                    : c
+                );
+            });
           });
-        })
-        .catch(onErr);
-    } else {
-      api
-        .descendants(treeId, rootId)
-        .then((d) => {
-          if (cancelled) return;
-          treeDataFor.current = want;
-          const pending = loadPhotos(d);
-          setTreeData(d);
-          void pending.then((added) => {
-            if (added) setTreeData((cur) => (cur === d ? { ...d } : cur));
-          });
-        })
-        .catch(onErr);
-    }
+    request.catch((err) => {
+      if (!cancelled) setChartError(err instanceof Error ? err.message : "Failed to load chart");
+    });
     return () => {
       cancelled = true;
     };
-  }, [treeId, rootId, reloadKey, viewMode, loadPhotos]);
+  }, [treeId, rootId, reloadKey, viewMode, wanted, fresh, photos, chartAttempt]);
 
   async function reload() {
     await loadData();
@@ -443,23 +509,24 @@ export default function TreeViewPage() {
       });
   }
 
-  // The person's parents (resolved individuals) across the families they're a child of.
-  function parentsOf(personId: string): Individual[] {
-    const out: Individual[] = [];
-    const seen = new Set<string>();
-    for (const f of families) {
-      if (!f.children.some((c) => c.individual_id === personId)) continue;
-      for (const pid of [f.husband_id, f.wife_id]) {
-        if (pid && !seen.has(pid)) {
-          const p = personById.get(pid);
-          if (p) {
-            seen.add(pid);
-            out.push(p);
-          }
-        }
+  // The person's parents across the families they're a child of, birth parents
+  // first, each with how they are one ("ancestor": generations unknown).
+  function parentsOf(personId: string): { person: Individual; relation: string }[] {
+    const out = new Map<string, { person: Individual; relation: string }>();
+    const links = families
+      .flatMap((family) =>
+        family.children
+          .filter((c) => c.individual_id === personId)
+          .map((c) => ({ family, relation: family.gap ? "ancestor" : c.relation }))
+      )
+      .sort((a, b) => relationRank(a.relation) - relationRank(b.relation));
+    for (const { family, relation } of links) {
+      for (const pid of [family.husband_id, family.wife_id]) {
+        const person = pid ? personById.get(pid) : undefined;
+        if (person && !out.has(person.id)) out.set(person.id, { person, relation });
       }
     }
-    return out;
+    return [...out.values()];
   }
 
   // The person's children (resolved, ordered by birth order then family).
@@ -485,181 +552,120 @@ export default function TreeViewPage() {
 
   // ----- Mutations --------------------------------------------------------
   async function handleCreatePerson(fields: PersonFields) {
-    if (!treeId) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const created = await api.createIndividual(treeId, fieldsToPayload(fields));
-      await reload();
-      setRootId((r) => r ?? created.id);
-      setSelectedId(created.id);
-      setModal(null);
-      pushUndo(`Add ${displayName(created)}`, () => api.deleteIndividual(treeId, created.id));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to add person");
-    } finally {
-      setBusy(false);
-    }
+    const done = await save(
+      "Failed to add person",
+      (tid) => api.createIndividual(tid, fieldsToPayload(fields)),
+      (person) => undoByDeleting(`Add ${displayName(person)}`, person.id)
+    );
+    if (!done) return;
+    setModal(null);
+    setRootId((r) => r ?? done.result.id);
+    setSelectedId(done.result.id);
+  }
+
+  /** Undo for "add": delete the person. The server also removes a family left
+   * with nobody to link. */
+  function undoByDeleting(label: string, personId: string): UndoEntry {
+    const tid = treeId!;
+    return {
+      label,
+      run: async () => {
+        await api.deleteIndividual(tid, personId);
+        return [];
+      },
+    };
+  }
+
+  /** Undo for "delete": the server kept what it removed. */
+  function undoByRestoring(label: string, undoId: string): UndoEntry {
+    const tid = treeId!;
+    return { label, run: async () => (await api.restore(tid, undoId)).skipped };
   }
 
   async function handleEditPerson(fields: PersonFields) {
-    if (!treeId || !selectedId) return;
-    const before = selected; // includes photo + notes when the detail has loaded
-    const payload = fieldsToPayload(fields);
-    // The list omits photos and notes — openEdit waits for the detail, but as a
-    // backstop: if the form was somehow seeded without it and the user left the
-    // field blank, sending null would WIPE the stored value. Omit the field
-    // instead (the PUT is exclude_unset).
-    if (!selectedDetailLoaded) {
-      if (!fields.photo_url) delete payload.photo_url;
-      if (!fields.notes) delete payload.notes;
-    }
-    setBusy(true);
-    setError(null);
-    try {
-      await api.updateIndividual(treeId, selectedId, payload);
-      await reload();
+    if (!selected) return;
+    const before = selected;
+    // Send only what was changed: the rest of the form may be out of date by
+    // now, and writing it back would revert someone else's edit. Undo likewise.
+    const after = fieldsToPayload(fields);
+    const keys = (Object.keys(after) as (keyof Individual)[]).filter(
+      (k) => (after[k] ?? null) !== (before[k] ?? null)
+    );
+    if (keys.length === 0) {
       setModal(null);
-      if (before) {
-        const undoPayload = individualPayload(before);
-        if (!selectedDetailLoaded) {
-          delete undoPayload.photo_url;
-          delete undoPayload.notes;
-        }
-        pushUndo(`Edit ${displayName(before)}`, () =>
-          api.updateIndividual(treeId, before.id, undoPayload)
-        );
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to save changes");
-    } finally {
-      setBusy(false);
+      return;
     }
+    const pick = (from: Partial<Individual>): Partial<Individual> =>
+      Object.fromEntries(keys.map((k) => [k, from[k] ?? null]));
+    const done = await save(
+      "Failed to save changes",
+      (tid) => api.updateIndividual(tid, before.id, pick(after)),
+      () => ({
+        label: `Edit ${displayName(before)}`,
+        run: async () => {
+          await api.updateIndividual(before.tree_id, before.id, pick(before));
+          return [];
+        },
+      })
+    );
+    if (done) setModal(null);
   }
 
   async function handleDeletePerson() {
-    if (!treeId || !selected) return;
-    if (!confirm(`Delete ${displayName(selected)}? This also removes their family links.`)) return;
-    // Capture everything needed to put the person back: their full record, the
-    // families they are a parent in, and the families they are a child in. The
-    // list item lacks notes and photo, so fetch the detail if it isn't in yet —
-    // an undo must restore the person whole.
-    let person: Individual = selected;
-    if (!selectedDetailLoaded) {
-      try {
-        person = await api.getIndividual(treeId, selected.id);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "Failed to load person details");
-        return;
-      }
-    }
-    const asParent = families.filter(
-      (f) => f.husband_id === person.id || f.wife_id === person.id
+    if (!selected) return;
+    const person = selected;
+    if (!confirm(`Delete ${displayName(person)}? This also removes their family links.`)) return;
+    await save(
+      "Failed to delete",
+      (tid) => api.deleteIndividual(tid, person.id),
+      ({ undo_id }) => undoByRestoring(`Delete ${displayName(person)}`, undo_id)
     );
-    const asChild = families
-      .filter((f) => f.children.some((c) => c.individual_id === person.id))
-      .map((f) => {
-        const c = f.children.find((x) => x.individual_id === person.id);
-        return { familyId: f.id, birth_order: c?.birth_order ?? null, relation: c?.relation ?? "biological" };
-      });
-    setBusy(true);
-    setError(null);
-    try {
-      await api.deleteIndividual(treeId, person.id);
-      setSelectedId(null);
-      await reload();
-      pushUndo(`Delete ${displayName(person)}`, async () => {
-        const recreated = await api.createIndividual(treeId, individualPayload(person));
-        const current = await api.listFamilies(treeId);
-        const currentById = new Map(current.map((f) => [f.id, f]));
-        for (const fam of asParent) {
-          const slot = fam.husband_id === person.id ? "husband_id" : "wife_id";
-          if (currentById.has(fam.id)) {
-            // The family survived (it had children); just restore the emptied slot.
-            await api.updateFamily(treeId, fam.id, { [slot]: recreated.id });
-          } else {
-            // The family was cleaned up as a ghost; recreate it.
-            const other = fam.husband_id === person.id ? fam.wife_id : fam.husband_id;
-            await api.createFamily(treeId, {
-              husband_id: slot === "husband_id" ? recreated.id : other,
-              wife_id: slot === "wife_id" ? recreated.id : other,
-              married_date: fam.married_date,
-              married_place: fam.married_place,
-              divorced_date: fam.divorced_date,
-              notes: fam.notes,
-              marriage_order: fam.marriage_order,
-              children: fam.children,
-            });
-          }
-        }
-        for (const link of asChild) {
-          const fam = currentById.get(link.familyId);
-          if (fam)
-            await api.updateFamily(treeId, fam.id, {
-              children: [
-                ...fam.children.map(childRef),
-                { individual_id: recreated.id, birth_order: link.birth_order, relation: link.relation },
-              ],
-            });
-        }
-      });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to delete");
-    } finally {
-      setBusy(false);
-    }
   }
 
-  async function handleAddSpouse(fields: PersonFields) {
-    if (!treeId || !selected) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const spouse = await api.createIndividual(treeId, fieldsToPayload(fields));
-      await api.createFamily(treeId, {
-        ...assignSpouseSlots(selected, spouse),
-        unmarried: !spouseMarried,
-        children: [],
-      });
-      await reload();
-      setModal(null);
-      // Deleting the new spouse cascades the marriage away (and the now-empty
-      // family is cleaned up server-side).
-      pushUndo(`Add spouse ${displayName(spouse)}`, () =>
-        api.deleteIndividual(treeId, spouse.id)
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to add spouse");
-    } finally {
-      setBusy(false);
-    }
+  /** Create a person already attached to the selected one, as one step. */
+  async function addRelative(
+    body: Omit<RelativeCreate, "person">,
+    fields: PersonFields
+  ): Promise<{ result: { person: Individual } } | false> {
+    if (!selected) return false;
+    const anchorId = selected.id;
+    const done = await save(
+      `Failed to add ${body.relationship}`,
+      (tid) => api.addRelative(tid, anchorId, { ...body, person: fieldsToPayload(fields) }),
+      ({ person }) =>
+        undoByDeleting(`Add ${body.relationship} ${displayName(person)}`, person.id)
+    );
+    if (done) setModal(null);
+    return done;
   }
+
+  const handleAddSpouse = (fields: PersonFields) =>
+    addRelative({ relationship: "spouse", unmarried: !spouseMarried }, fields);
 
   // Marry the selected person to someone ALREADY in the tree (e.g. a relative who
   // is also a spouse). Creates only the marriage family — neither person is new,
   // so undoing just removes that family.
   async function handleLinkExistingSpouse() {
-    if (!treeId || !selected || !linkSpouseId) return;
+    if (!selected || !linkSpouseId) return;
     const other = personById.get(linkSpouseId);
     if (!other) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const fam = await api.createFamily(treeId, {
-        ...assignSpouseSlots(selected, other),
-        unmarried: !spouseMarried,
-        children: [],
-      });
-      await reload();
-      setModal(null);
-      pushUndo(`Marry ${displayName(selected)} & ${displayName(other)}`, () =>
-        api.deleteFamily(treeId, fam.id)
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to link spouse");
-    } finally {
-      setBusy(false);
-    }
+    const done = await save(
+      "Failed to link spouse",
+      (tid) =>
+        api.createFamily(tid, {
+          ...assignSpouseSlots(selected, other),
+          unmarried: !spouseMarried,
+          children: [],
+        }),
+      (fam) => ({
+        label: `Marry ${displayName(selected)} & ${displayName(other)}`,
+        run: async () => {
+          await api.deleteFamily(fam.tree_id, fam.id);
+          return [];
+        },
+      })
+    );
+    if (done) setModal(null);
   }
 
   function openAddSpouse() {
@@ -669,114 +675,30 @@ export default function TreeViewPage() {
     setModal("addSpouse");
   }
 
-  async function handleAddChild(fields: PersonFields) {
-    if (!treeId || !selected) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const child = await api.createIndividual(treeId, fieldsToPayload(fields));
-      if (childFamilyChoice !== "new") {
-        const fam = families.find((f) => f.id === childFamilyChoice);
-        if (fam) {
-          const existing = fam.children.map(childRef);
-          await api.updateFamily(treeId, fam.id, {
-            children: [
-              ...existing,
-              {
-                individual_id: child.id,
-                birth_order: existing.length + 1,
-                relation: childRelation,
-              },
-            ],
-          });
-        }
-      } else {
-        // New single-parent family with the selected person as the parent.
-        const slot = selected.sex === "F" ? { wife_id: selected.id } : { husband_id: selected.id };
-        await api.createFamily(treeId, {
-          ...slot,
-          children: [{ individual_id: child.id, birth_order: 1, relation: childRelation }],
-        });
-      }
-      await reload();
-      setModal(null);
-      // Deleting the child removes its parent link (and a new single-parent
-      // family, if one was created, is cleaned up server-side).
-      pushUndo(`Add child ${displayName(child)}`, () => api.deleteIndividual(treeId, child.id));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to add child");
-    } finally {
-      setBusy(false);
-    }
-  }
+  const handleAddChild = (fields: PersonFields) =>
+    addRelative(
+      {
+        relationship: "child",
+        relation: childRelation,
+        ...(childFamilyChoice === "new" ? {} : { family_id: childFamilyChoice }),
+      },
+      fields
+    );
 
   // Add an older-generation person ABOVE the selected one (e.g. when research
-  // turns up an earlier ancestor). Links them as a parent and re-roots the view
-  // on the new person so they sit at the top.
+  // turns up an earlier ancestor), and re-root the view on them so they sit at
+  // the top.
   async function handleAddParent(fields: PersonFields) {
-    if (!treeId || !selected) return;
-    const child = selected;
-    setBusy(true);
-    setError(null);
-    try {
-      const parent = await api.createIndividual(treeId, fieldsToPayload(fields));
-      const childFam = families.find((f) => f.children.some((c) => c.individual_id === child.id));
-      const wantSlot = parent.sex === "F" ? "wife_id" : "husband_id";
-      const otherSlot = wantSlot === "wife_id" ? "husband_id" : "wife_id";
-      let createdFamId: string | null = null;
-      if (childFam && (!childFam[wantSlot] || !childFam[otherSlot])) {
-        // The child already has a parent-family with a free slot — fill it, so the
-        // two parents become a couple over this child.
-        const slot = childFam[wantSlot] ? otherSlot : wantSlot;
-        await api.updateFamily(treeId, childFam.id, { [slot]: parent.id });
-      } else {
-        const created = await api.createFamily(treeId, {
-          [wantSlot]: parent.id,
-          children: [{ individual_id: child.id, birth_order: 1, relation: "biological" }],
-        });
-        createdFamId = created.id;
-      }
-      await reload();
-      setRootId(parent.id);
-      setSelectedId(parent.id);
-      setModal(null);
-      pushUndo(`Add parent ${displayName(parent)}`, async () => {
-        if (createdFamId) await api.deleteFamily(treeId, createdFamId);
-        await api.deleteIndividual(treeId, parent.id); // cascades the slot back to NULL
-      });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to add parent");
-    } finally {
-      setBusy(false);
-    }
+    const done = await addRelative({ relationship: "parent" }, fields);
+    if (!done) return;
+    setRootId(done.result.person.id);
+    setSelectedId(done.result.person.id);
   }
 
   // Add a known descendant of unknown depth: a person known to descend from the
-  // selected one, but with the intervening generations unknown. Stored as a
-  // single-parent family flagged `gap` so the connector renders dotted.
-  async function handleAddDescendant(fields: PersonFields) {
-    if (!treeId || !selected) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const desc = await api.createIndividual(treeId, fieldsToPayload(fields));
-      const slot = selected.sex === "F" ? { wife_id: selected.id } : { husband_id: selected.id };
-      await api.createFamily(treeId, {
-        ...slot,
-        gap: true,
-        children: [{ individual_id: desc.id, birth_order: 1, relation: "biological" }],
-      });
-      await reload();
-      setModal(null);
-      pushUndo(`Add descendant ${displayName(desc)}`, () =>
-        api.deleteIndividual(treeId, desc.id)
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to add descendant");
-    } finally {
-      setBusy(false);
-    }
-  }
+  // selected one, but with the intervening generations unknown (rendered dotted).
+  const handleAddDescendant = (fields: PersonFields) =>
+    addRelative({ relationship: "descendant" }, fields);
 
   function openRelate() {
     // Seed with the selected person (if any) plus an empty slot to compare.
@@ -804,31 +726,26 @@ export default function TreeViewPage() {
     );
   }
 
-  // Move a marriage up/down in order, renumbering all of the person's marriages.
+  // Move a marriage up/down in order.
   async function moveMarriage(personId: string, familyId: string, dir: -1 | 1) {
-    if (!treeId) return;
-    const list = orderedMarriages(personId).map((m) => m.family);
-    const idx = list.findIndex((f) => f.id === familyId);
+    const before = orderedMarriages(personId).map((m) => m.family.id);
+    const idx = before.indexOf(familyId);
     const swap = idx + dir;
-    if (idx < 0 || swap < 0 || swap >= list.length) return;
-    const before = list.map((f) => ({ id: f.id, marriage_order: f.marriage_order }));
-    [list[idx], list[swap]] = [list[swap], list[idx]];
-    setBusy(true);
-    try {
-      await Promise.all(
-        list.map((f, i) => api.updateFamily(treeId, f.id, { marriage_order: i + 1 }))
-      );
-      await reload();
-      pushUndo("Reorder marriages", () =>
-        Promise.all(
-          before.map((b) => api.updateFamily(treeId, b.id, { marriage_order: b.marriage_order }))
-        ).then(() => undefined)
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to reorder marriages");
-    } finally {
-      setBusy(false);
-    }
+    if (idx < 0 || swap < 0 || swap >= before.length) return;
+    const after = [...before];
+    [after[idx], after[swap]] = [after[swap], after[idx]];
+    const tid = treeId!;
+    await save(
+      "Failed to reorder marriages",
+      () => api.setMarriageOrder(tid, personId, after),
+      () => ({
+        label: "Reorder marriages",
+        run: async () => {
+          await api.setMarriageOrder(tid, personId, before);
+          return [];
+        },
+      })
+    );
   }
 
   // ----- Family / marriage editing ----------------------------------------
@@ -846,7 +763,6 @@ export default function TreeViewPage() {
   const blankToNull = (s: string) => (s.trim() === "" ? null : s.trim());
 
   async function handleSaveFamily() {
-    if (!treeId || !editFamilyId) return;
     const fam = families.find((f) => f.id === editFamilyId);
     if (!fam) return;
     const before = {
@@ -855,29 +771,30 @@ export default function TreeViewPage() {
       married_place: fam.married_place,
       divorced_date: fam.divorced_date,
     };
-    setBusy(true);
-    setError(null);
-    try {
-      await api.updateFamily(treeId, editFamilyId, {
-        unmarried: !famForm.married,
-        married_date: blankToNull(famForm.married_date),
-        married_place: blankToNull(famForm.married_place),
-        divorced_date: blankToNull(famForm.divorced_date),
-      });
-      await reload();
-      setModal(null);
-      pushUndo("Edit marriage", () => api.updateFamily(treeId, editFamilyId, before));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to save marriage");
-    } finally {
-      setBusy(false);
-    }
+    const done = await save(
+      "Failed to save marriage",
+      (tid) =>
+        api.updateFamily(tid, fam.id, {
+          unmarried: !famForm.married,
+          married_date: blankToNull(famForm.married_date),
+          married_place: blankToNull(famForm.married_place),
+          divorced_date: blankToNull(famForm.divorced_date),
+        }),
+      () => ({
+        label: "Edit marriage",
+        run: async () => {
+          await api.updateFamily(fam.tree_id, fam.id, before);
+          return [];
+        },
+      })
+    );
+    if (done) setModal(null);
   }
 
   // Remove a partnership. With children, keep them under the OTHER partner (just
   // drop this person from the couple); childless, delete the family outright.
   async function handleRemoveMarriage(family: Family, coParentId: string | null) {
-    if (!treeId || !selected) return;
+    if (!selected) return;
     const label = coParentId
       ? `the marriage of ${displayName(selected)} & ${displayName(personById.get(coParentId))}`
       : "this marriage";
@@ -886,44 +803,66 @@ export default function TreeViewPage() {
       ? `Remove ${label}? Their ${family.children.length} child(ren) will stay with ${displayName(selected)}.`
       : `Remove ${label}?`;
     if (!confirm(msg)) return;
-    const slot = family.husband_id === coParentId ? "husband_id" : "wife_id";
-    setBusy(true);
-    setError(null);
-    try {
-      if (hasKids) {
-        await api.updateFamily(treeId, family.id, { [slot]: null });
-        await reload();
-        setModal(null);
-        pushUndo("Remove marriage", () =>
-          api.updateFamily(treeId, family.id, { [slot]: coParentId })
-        );
-      } else {
-        await api.deleteFamily(treeId, family.id);
-        await reload();
-        setModal(null);
-        pushUndo("Remove marriage", () =>
-          api.createFamily(treeId, {
-            husband_id: family.husband_id,
-            wife_id: family.wife_id,
-            married_date: family.married_date,
-            married_place: family.married_place,
-            divorced_date: family.divorced_date,
-            marriage_order: family.marriage_order,
-            unmarried: family.unmarried,
-            children: [],
-          })
-        );
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to remove marriage");
-    } finally {
-      setBusy(false);
+    if (!hasKids) {
+      const deleted = await save(
+        "Failed to remove marriage",
+        (tid) => api.deleteFamily(tid, family.id),
+        ({ undo_id }) => undoByRestoring("Remove marriage", undo_id)
+      );
+      if (deleted) setModal(null);
+      return;
     }
+    const setSlot = (from: string | null, to: string | null) =>
+      api.updateFamily(
+        family.tree_id,
+        family.id,
+        family.husband_id === coParentId
+          ? { husband_id: to, expected: { husband_id: from } }
+          : { wife_id: to, expected: { wife_id: from } }
+      );
+    const done = await save(
+      "Failed to remove marriage",
+      () => setSlot(coParentId, null),
+      () => ({
+        label: "Remove marriage",
+        run: async () => {
+          await setSlot(null, coParentId);
+          return [];
+        },
+      })
+    );
+    if (done) setModal(null);
   }
+
+  /** Replace a family's list of children, provided it is still the list on
+   * screen (the server refuses otherwise). */
+  async function saveChildren(
+    family: Family,
+    children: ChildRef[],
+    label: string,
+    failure: string
+  ) {
+    const before = family.children.map(childRef);
+    const replace = (from: ChildRef[], to: ChildRef[]) =>
+      api.updateFamily(family.tree_id, family.id, { children: to, expected: { children: from } });
+    await save(
+      failure,
+      () => replace(before, children),
+      () => ({
+        label,
+        run: async () => {
+          await replace(children, before);
+          return [];
+        },
+      })
+    );
+  }
+
+  const numbered = (children: ChildRef[]): ChildRef[] =>
+    children.map((c, i) => ({ ...childRef(c), birth_order: i + 1 }));
 
   // Reorder a child within its family (renumbers birth_order).
   async function moveChild(family: Family, childId: string, dir: -1 | 1) {
-    if (!treeId) return;
     const list = [...family.children].sort(
       (a, b) => (a.birth_order ?? Infinity) - (b.birth_order ?? Infinity)
     );
@@ -931,23 +870,12 @@ export default function TreeViewPage() {
     const swap = idx + dir;
     if (idx < 0 || swap < 0 || swap >= list.length) return;
     [list[idx], list[swap]] = [list[swap], list[idx]];
-    setBusy(true);
-    try {
-      await api.updateFamily(treeId, family.id, {
-        children: list.map((c, i) => ({ ...childRef(c), birth_order: i + 1 })),
-      });
-      await reload();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to reorder children");
-    } finally {
-      setBusy(false);
-    }
+    await saveChildren(family, numbered(list), "Reorder children", "Failed to reorder children");
   }
 
   // Order a family's children oldest-first by birth date. Children with no
   // parseable birth year keep their current relative order and sort to the end.
   async function sortChildrenByBirth(family: Family) {
-    if (!treeId) return;
     const current = [...family.children].sort(
       (a, b) => (a.birth_order ?? Infinity) - (b.birth_order ?? Infinity)
     );
@@ -962,57 +890,36 @@ export default function TreeViewPage() {
       if (b.year === null) return -1;
       return a.year - b.year; // oldest (earliest / most-negative BC) first
     });
-    setBusy(true);
-    try {
-      await api.updateFamily(treeId, family.id, {
-        children: withPos.map((w, i) => ({ ...childRef(w.c), birth_order: i + 1 })),
-      });
-      await reload();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to sort children");
-    } finally {
-      setBusy(false);
-    }
+    await saveChildren(
+      family,
+      numbered(withPos.map((w) => w.c)),
+      "Sort children",
+      "Failed to sort children"
+    );
   }
 
   // Detach a child from a family (removes the parent link; the person stays).
   async function detachChild(family: Family, childId: string) {
-    if (!treeId) return;
-    const child = personById.get(childId);
-    if (!confirm(`Remove ${displayName(child)} as a child of this family? The person is kept.`)) return;
-    const before = family.children.map(childRef);
-    setBusy(true);
-    try {
-      await api.updateFamily(treeId, family.id, {
-        children: before.filter((c) => c.individual_id !== childId),
-      });
-      await reload();
-      pushUndo(`Detach ${displayName(child)}`, () =>
-        api.updateFamily(treeId, family.id, { children: before })
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to detach child");
-    } finally {
-      setBusy(false);
-    }
+    const name = displayName(personById.get(childId));
+    if (!confirm(`Remove ${name} as a child of this family? The person is kept.`)) return;
+    await saveChildren(
+      family,
+      family.children.map(childRef).filter((c) => c.individual_id !== childId),
+      `Detach ${name}`,
+      "Failed to detach child"
+    );
   }
 
   // Change a child's relationship type (biological/adopted/step/foster) in a family.
   async function setChildRelationship(family: Family, childId: string, relation: string) {
-    if (!treeId) return;
-    setBusy(true);
-    try {
-      await api.updateFamily(treeId, family.id, {
-        children: family.children.map((c) =>
-          c.individual_id === childId ? { ...childRef(c), relation } : childRef(c)
-        ),
-      });
-      await reload();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to update child relationship");
-    } finally {
-      setBusy(false);
-    }
+    await saveChildren(
+      family,
+      family.children.map((c) =>
+        c.individual_id === childId ? { ...childRef(c), relation } : childRef(c)
+      ),
+      "Change relationship",
+      "Failed to update child relationship"
+    );
   }
 
   async function handleImport(e: ChangeEvent<HTMLInputElement>) {
@@ -1022,7 +929,17 @@ export default function TreeViewPage() {
     setError(null);
     setSummary(null);
     try {
-      const result = await api.importGedcom(treeId, file);
+      const result = await api.importGedcom(treeId, file).catch((err) => {
+        const repeated =
+          err instanceof ApiError && err.status === 409 && err.message.includes("already imported");
+        if (!repeated) throw err;
+        const again = confirm(
+          "This exact file was already imported into this tree. Importing it again would " +
+            "duplicate every person in it. Import it anyway?"
+        );
+        return again ? api.importGedcom(treeId, file, true) : null;
+      });
+      if (!result) return; // a repeat, and they chose not to
       setSummary(result);
       await reload();
     } catch (err) {
@@ -1040,14 +957,7 @@ export default function TreeViewPage() {
 
   // People who have at least one parent recorded — used to offer "expand
   // ancestry" on a married-in spouse box.
-  const peopleWithParents = useMemo(() => {
-    const ids = new Set<string>();
-    for (const f of families) {
-      if (!f.husband_id && !f.wife_id) continue;
-      for (const c of f.children) ids.add(c.individual_id);
-    }
-    return ids;
-  }, [families]);
+  const peopleWithParents = useMemo(() => new Set(parentFamilies.keys()), [parentFamilies]);
 
   // Drop any expanded spouse-ancestry when switching trees.
   useEffect(() => {
@@ -1061,11 +971,7 @@ export default function TreeViewPage() {
     const seen = new Set(path);
     let cur = personId;
     for (;;) {
-      const fam = families.find(
-        (f) => (f.husband_id || f.wife_id) && f.children.some((c) => c.individual_id === cur)
-      );
-      if (!fam) break;
-      const parent = fam.husband_id ?? fam.wife_id;
+      const parent = parentOf(cur);
       if (!parent || seen.has(parent)) break;
       path.push(parent);
       seen.add(parent);
@@ -1106,7 +1012,7 @@ export default function TreeViewPage() {
       const tree = await api.descendants(tid, path[path.length - 1]);
       if (treeIdRef.current !== tid) return; // stale response for another tree
       prune(tree);
-      await loadPhotos(tree); // grafts are small — wait so they render complete
+      await photos.load(tree); // grafts are small — wait so they render complete
       if (treeIdRef.current !== tid) return;
       setExpandedFamily((m) => ({ ...m, [spouseId]: tree }));
     } catch (err) {
@@ -1253,7 +1159,7 @@ export default function TreeViewPage() {
   }
 
   function openAddChild() {
-    const fams = selected ? spouseFamiliesOf(selected.id) : [];
+    const fams = selected ? orderedMarriages(selected.id) : [];
     setChildFamilyChoice(fams.length > 0 ? fams[0].family.id : "new");
     setChildRelation("biological");
     setModal("addChild");
@@ -1261,11 +1167,7 @@ export default function TreeViewPage() {
 
   // Add a child straight to a couple (from the chart "+" on a spouse box).
   function addChildToCouple(aId: string, bId: string) {
-    const fam = families.find(
-      (f) =>
-        (f.husband_id === aId && f.wife_id === bId) ||
-        (f.husband_id === bId && f.wife_id === aId)
-    );
+    const fam = orderedMarriages(aId).find((m) => m.coParent?.id === bId)?.family;
     if (!fam) return;
     setSelectedId(aId);
     setChildFamilyChoice(fam.id);
@@ -1284,14 +1186,29 @@ export default function TreeViewPage() {
   // re-renders (e.g. each keystroke in the search box).
   const onRootChange = useCallback((id: string | null) => setRootId(id), []);
 
-  // "Husband ♂ + Wife ♀" label for the couple-picker, with unknown/empty slots.
+  // "Husband ♂ + Wife ♀" label for the couple-picker, with unknown/empty slots,
+  // and the dates, which tell apart a couple who married twice.
   function coupleLabel(family: Family): string {
     const h = family.husband_id ? personById.get(family.husband_id) ?? null : null;
     const w = family.wife_id ? personById.get(family.wife_id) ?? null : null;
     const part = (p: Individual | null, glyph: string) =>
       p ? `${displayName(p)} ${glyph}` : `(no partner)`;
-    return `${part(h, "♂")}  +  ${part(w, "♀")}`;
+    const dates = marriageDates(family);
+    return `${part(h, "♂")}  +  ${part(w, "♀")}${dates ? ` (${dates})` : ""}`;
   }
+
+  const chartPlaceholder = (
+    <Centered>
+      {chartError ? (
+        <div className="text-center">
+          <p className="mb-3">The chart couldn't be loaded.</p>
+          <PanelButton onClick={() => setChartAttempt((n) => n + 1)}>Try again</PanelButton>
+        </div>
+      ) : (
+        "Building chart…"
+      )}
+    </Centered>
+  );
 
   return (
     <div className="flex h-full flex-col">
@@ -1528,21 +1445,52 @@ export default function TreeViewPage() {
         </div>
       </header>
 
-      {error && (
-        <p className="bg-red-50 px-4 py-2 text-sm text-red-700 dark:bg-red-950/50 dark:text-red-300">
-          {error}
+      {(error ?? chartError) && (
+        <p role="alert" className="bg-red-50 px-4 py-2 text-sm text-red-700 dark:bg-red-950/50 dark:text-red-300">
+          {error ?? chartError}
         </p>
+      )}
+      {undoGaps.length > 0 && (
+        <div className="flex items-start justify-between gap-3 bg-amber-50 px-4 py-2 text-sm text-amber-800 dark:bg-amber-950/40 dark:text-amber-300">
+          <div>
+            Undone, except for what the tree no longer has room for:
+            <ul className="list-disc pl-5">
+              {undoGaps.map((gap) => (
+                <li key={gap}>{gap}</li>
+              ))}
+            </ul>
+          </div>
+          <button
+            onClick={() => setUndoGaps([])}
+            className="shrink-0 font-medium hover:underline"
+            aria-label="Dismiss"
+          >
+            ✕
+          </button>
+        </div>
       )}
       {summary && (
         <div className="flex items-start justify-between gap-3 bg-green-50 px-4 py-2 text-sm text-green-800 dark:bg-green-950/50 dark:text-green-300">
-          <span>
+          <div>
             Imported {summary.individuals_imported} individuals, {summary.families_imported} families,{" "}
             {summary.children_links} parent-child links
             {summary.sources_imported > 0 && `, ${summary.sources_imported} source(s)`}
             {summary.unknown_spouses_created > 0 &&
               `, created ${summary.unknown_spouses_created} unknown spouse placeholder(s)`}
-            .{summary.warnings.length > 0 && ` ${summary.warnings.length} warning(s).`}
-          </span>
+            .
+            {summary.warnings.length > 0 && (
+              <details className="mt-1">
+                <summary className="cursor-pointer font-medium">
+                  {summary.warnings.length} warning(s)
+                </summary>
+                <ul className="mt-1 max-h-40 list-disc overflow-y-auto pl-5">
+                  {summary.warnings.map((w, i) => (
+                    <li key={i}>{w}</li>
+                  ))}
+                </ul>
+              </details>
+            )}
+          </div>
           <button
             onClick={() => setSummary(null)}
             className="shrink-0 font-medium hover:underline"
@@ -1596,23 +1544,23 @@ export default function TreeViewPage() {
             </div>
           </Centered>
         ) : viewMode === "ancestors" ? (
-          ancestorData ? (
+          ancestorChart ? (
             <AncestorChart
-              root={ancestorData}
+              root={ancestorChart}
               onSelect={onChartSelect}
               theme={theme}
               highlightIds={highlightIds ?? undefined}
             />
           ) : (
-            <Centered>Building chart…</Centered>
+            chartPlaceholder
           )
-        ) : treeData ? (
+        ) : descendantChart ? (
           <DescendantPyramid
-            root={treeData}
+            root={descendantChart}
             onSelect={onChartSelect}
             showConverging={showConverging}
             magnify={magnify}
-            onAddChild={onChartAddChild}
+            onAddChild={canEdit ? onChartAddChild : undefined}
             theme={theme}
             highlightIds={highlightIds ?? undefined}
             spousesWithParents={peopleWithParents}
@@ -1621,10 +1569,10 @@ export default function TreeViewPage() {
             orientation={orientation}
           />
         ) : (
-          <Centered>Building chart…</Centered>
+          chartPlaceholder
         )}
 
-        {(viewMode === "ancestors" ? ancestorData : treeData) && (
+        {(viewMode === "ancestors" ? ancestorChart : descendantChart) && (
           <div className="pointer-events-none absolute bottom-3 left-3 rounded-lg bg-white/80 px-3 py-1.5 text-xs text-gray-500 shadow dark:bg-slate-800/80 dark:text-slate-400">
             {viewMode === "ancestors"
               ? "Ancestors fan upward · drag to pan · click a person to centre on them"
@@ -1672,6 +1620,7 @@ export default function TreeViewPage() {
 
             {treeId && (
               <SourcesSection
+                key={`${treeId}:${selected.id}`}
                 treeId={treeId}
                 personId={selected.id}
                 canEdit={canEdit}
@@ -1694,7 +1643,7 @@ export default function TreeViewPage() {
               return (
                 <div className="mb-4 space-y-3 border-t border-gray-100 pt-3 text-sm dark:border-slate-700">
                   {parents.length > 0 && (
-                    <Relatives label="Parents" people={parents} onPick={handleSelect} />
+                    <Parents parents={parents} onPick={handleSelect} />
                   )}
                   {partners.length > 0 && (
                     <div>
@@ -2194,7 +2143,7 @@ export default function TreeViewPage() {
                 <div className="flex gap-2 pt-1">
                   <button
                     onClick={() => handleRemoveMarriage(fam, coParentId)}
-                    disabled={busy}
+                    disabled={busy || (!coParentId && kids.length > 0)}
                     className="rounded-lg border border-red-200 px-3 py-2 font-medium text-red-600 hover:bg-red-50 disabled:opacity-50 dark:border-red-900 dark:text-red-400 dark:hover:bg-red-950/40"
                   >
                     Remove marriage
@@ -2286,11 +2235,23 @@ export default function TreeViewPage() {
           )}
         </Modal>
       )}
-      {modal === "duplicates" && (
+      {merge && treeId && personById.has(merge.survivorId) && personById.has(merge.duplicateId) && (
+        <MergeDialog
+          treeId={treeId}
+          survivor={personById.get(merge.survivorId)!}
+          duplicate={personById.get(merge.duplicateId)!}
+          personById={personById}
+          busy={busy}
+          onMerge={handleMerge}
+          onClose={() => setMerge(null)}
+        />
+      )}
+      {modal === "duplicates" && !merge && (
         <Modal title={`Possible duplicates (${duplicates.length})`} onClose={() => setModal(null)}>
           <p className="mb-3 text-xs text-gray-500 dark:text-slate-400">
             Same name with a matching (or unknown) birth year. Merging moves all of one person's
-            relationships onto the other and deletes the duplicate.
+            relationships onto the other and deletes the duplicate. You'll see what would be lost
+            first.
           </p>
           {duplicates.length === 0 ? (
             <p className="text-sm text-gray-500 dark:text-slate-400">No duplicates to review.</p>
@@ -2305,14 +2266,14 @@ export default function TreeViewPage() {
                   <div className="text-gray-700 dark:text-slate-200">{personSummary(b)}</div>
                   <div className="mt-2 flex flex-wrap gap-2">
                     <button
-                      onClick={() => handleMerge(a.id, b.id)}
+                      onClick={() => setMerge({ survivorId: a.id, duplicateId: b.id })}
                       disabled={busy}
                       className="flex-1 rounded-lg border border-gray-300 px-2 py-1 text-xs font-medium text-gray-700 hover:bg-gray-100 disabled:opacity-50 dark:border-slate-600 dark:text-slate-200 dark:hover:bg-slate-700"
                     >
                       Keep #1, merge #2 in
                     </button>
                     <button
-                      onClick={() => handleMerge(b.id, a.id)}
+                      onClick={() => setMerge({ survivorId: b.id, duplicateId: a.id })}
                       disabled={busy}
                       className="flex-1 rounded-lg border border-gray-300 px-2 py-1 text-xs font-medium text-gray-700 hover:bg-gray-100 disabled:opacity-50 dark:border-slate-600 dark:text-slate-200 dark:hover:bg-slate-700"
                     >
@@ -2535,23 +2496,26 @@ function RelativeLink({ person, onPick }: { person: Individual; onPick: (id: str
   );
 }
 
-/** A labelled list of clickable relatives (parents / children). */
-function Relatives({
-  label,
-  people,
+/** The person's parents, each marked unless they are a birth parent. */
+function Parents({
+  parents,
   onPick,
 }: {
-  label: string;
-  people: Individual[];
+  parents: { person: Individual; relation: string }[];
   onPick: (id: string) => void;
 }) {
   return (
     <div>
-      <p className="mb-1 text-xs font-medium text-gray-500 dark:text-slate-400">{label}</p>
+      <p className="mb-1 text-xs font-medium text-gray-500 dark:text-slate-400">Parents</p>
       <ul className="space-y-0.5">
-        {people.map((p) => (
-          <li key={p.id} className="flex">
-            <RelativeLink person={p} onPick={onPick} />
+        {parents.map(({ person, relation }) => (
+          <li key={person.id} className="flex items-center gap-1.5">
+            <RelativeLink person={person} onPick={onPick} />
+            {relation !== "biological" && (
+              <span className="shrink-0 rounded bg-amber-100 px-1 py-0.5 text-[10px] font-medium text-amber-700 dark:bg-amber-950/50 dark:text-amber-300">
+                {relation === "adopted" ? "adoptive" : relation}
+              </span>
+            )}
           </li>
         ))}
       </ul>
@@ -2605,29 +2569,6 @@ function childRef(c: ChildRef): ChildRef {
   return { individual_id: c.individual_id, birth_order: c.birth_order, relation: c.relation };
 }
 
-/** The editable fields of an individual, for restoring/recreating on undo. */
-function individualPayload(i: Individual): Partial<Individual> {
-  return {
-    given_name: i.given_name,
-    middle_name: i.middle_name,
-    surname: i.surname,
-    married_name: i.married_name,
-    nickname: i.nickname,
-    sex: i.sex,
-    birth_date: i.birth_date,
-    birth_place: i.birth_place,
-    death_date: i.death_date,
-    death_place: i.death_place,
-    age: i.age,
-    notes: i.notes,
-    photo_url: i.photo_url,
-    is_unknown: i.is_unknown,
-    // Preserved so undoing a delete keeps GEDCOM round-trip fidelity — the
-    // backend accepts it on create and echoes it on export.
-    gedcom_xref: i.gedcom_xref,
-  };
-}
-
 function sexLabel(sex: string | null): string | null {
   if (sex === "M") return "Male";
   if (sex === "F") return "Female";
@@ -2636,16 +2577,6 @@ function sexLabel(sex: string | null): string | null {
 
 function joinDatePlace(date: string | null, place: string | null): string | null {
   return [date, place].filter(Boolean).join(" · ") || null;
-}
-
-/** The parent to re-root on when going "up a level" (prefers the husband). */
-function parentOf(personId: string, families: Family[]): string | null {
-  for (const f of families) {
-    if (f.children.some((c) => c.individual_id === personId)) {
-      return f.husband_id ?? f.wife_id ?? null;
-    }
-  }
-  return null;
 }
 
 /**

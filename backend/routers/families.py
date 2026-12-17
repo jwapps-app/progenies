@@ -2,14 +2,15 @@
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session, selectinload
 
 from auth.deps import get_accessible_tree, get_editable_tree, require_in_tree
 from database import get_db
 from models import Child, Family, FamilyTree, Individual
-from routers.visualization import _ANCESTOR_CTE, MAX_GENERATIONS
-from schemas import ChildRef, FamilyCreate, FamilyOut, FamilyUpdate
+from schemas import ChildRef, DeletionOut, FamilyCreate, FamilyExpected, FamilyOut, FamilyUpdate
+from services import undo
+from services.family_graph import ancestor_ids, lock_tree, next_marriage_order
 
 router = APIRouter(prefix="/api/trees/{tree_id}/families", tags=["families"])
 
@@ -54,28 +55,36 @@ def _reject_parent_as_child(fam: Family, child_ids: set[uuid.UUID]) -> None:
 
 def _reject_ancestry_cycle(db: Session, tree: FamilyTree, fam: Family, child_ids: set[uuid.UUID]) -> None:
     """No child may be an ancestor of either parent — otherwise the pedigree
-    becomes a loop (A's parent is B, whose parent is A), which every ancestor
-    walk then only survives by hitting its depth cap.
-
-    Reuses the visualization's ancestor CTE: from each parent, walk child ->
-    parents upward (tree-scoped, generation-bounded) and check whether any of
-    this family's children shows up in that closure. Runs AFTER the family's
+    becomes a loop (A's parent is B, whose parent is A). Runs AFTER the family's
     own rows are flushed, so it sees the state that would be committed."""
     if not child_ids:
         return
     for pid in _parents(fam):
-        ancestors = {
-            row.individual_id
-            for row in db.execute(
-                _ANCESTOR_CTE, {"root": pid, "tree": tree.id, "max_gen": MAX_GENERATIONS}
-            ).all()
-        }
-        looped = ancestors & child_ids
+        looped = ancestor_ids(db, tree, pid) & child_ids
         if looped:
             raise _invalid(
                 f"Individual {next(iter(looped))} is an ancestor of a parent in this "
                 "family and cannot also be its child"
             )
+
+
+def _reject_stale(db: Session, fam: Family, expected: FamilyExpected | None) -> None:
+    """409 unless the family still looks the way the editor last saw it."""
+    if expected is None:
+        return
+    given = expected.model_fields_set
+    stale = any(slot in given and getattr(fam, slot) != getattr(expected, slot) for slot in ("husband_id", "wife_id"))
+    if expected.children is not None:
+        current = db.execute(
+            select(Child.individual_id, Child.birth_order, Child.relation).where(Child.family_id == fam.id)
+        ).all()
+        seen = [(c.individual_id, c.birth_order, c.relation) for c in expected.children]
+        stale |= {tuple(row) for row in current} != set(seen)
+    if stale:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Someone else changed this family while you were editing it — the latest version is shown now; please try again",
+        )
 
 
 def _sync_children(db: Session, fam: Family, refs: list[ChildRef], tree: FamilyTree) -> None:
@@ -138,24 +147,14 @@ def create_family(
     tree: FamilyTree = Depends(get_editable_tree),
     db: Session = Depends(get_db),
 ) -> Family:
+    lock_tree(db, tree)
     _validate_member(db, tree, payload.husband_id)
     _validate_member(db, tree, payload.wife_id)
     marriage_order = payload.marriage_order
     if marriage_order is None:
         # Default to the next position among the bloodline person's marriages.
         anchor_id = payload.husband_id or payload.wife_id
-        if anchor_id is not None:
-            existing = db.scalar(
-                select(func.count())
-                .select_from(Family)
-                .where(
-                    Family.tree_id == tree.id,
-                    (Family.husband_id == anchor_id) | (Family.wife_id == anchor_id),
-                )
-            )
-            marriage_order = existing + 1
-        else:
-            marriage_order = 1
+        marriage_order = next_marriage_order(db, tree, anchor_id) if anchor_id else 1
     fam = Family(
         tree_id=tree.id,
         husband_id=payload.husband_id,
@@ -196,8 +195,10 @@ def update_family(
     tree: FamilyTree = Depends(get_editable_tree),
     db: Session = Depends(get_db),
 ) -> Family:
+    lock_tree(db, tree)
     fam = require_in_tree(db, tree, Family, family_id)
-    data = payload.model_dump(exclude_unset=True)
+    _reject_stale(db, fam, payload.expected)
+    data = payload.model_dump(exclude_unset=True, exclude={"expected"})
     children = data.pop("children", None)
     if "husband_id" in data:
         _validate_member(db, tree, data["husband_id"])
@@ -221,12 +222,13 @@ def update_family(
     return fam
 
 
-@router.delete("/{family_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/{family_id}", response_model=DeletionOut)
 def delete_family(
     family_id: uuid.UUID,
     tree: FamilyTree = Depends(get_editable_tree),
     db: Session = Depends(get_db),
-) -> None:
-    fam = require_in_tree(db, tree, Family, family_id)
-    db.delete(fam)
+) -> DeletionOut:
+    lock_tree(db, tree)
+    undo_id = undo.delete_family(db, tree, require_in_tree(db, tree, Family, family_id))
     db.commit()
+    return DeletionOut(undo_id=undo_id)
