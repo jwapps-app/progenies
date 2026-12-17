@@ -7,17 +7,18 @@ import * as d3 from "d3";
 // between MIN and MAX so a bare first name gets a small box and a novel-length
 // name can't blow the layout apart.
 const MIN_NODE_WIDTH = 72;
-export const MAX_NODE_WIDTH = 176;
+export const MAX_NODE_WIDTH = 200;
 // Tallest autosized card (two name lines + lifespan). Both charts derive their
 // generation spacing from this, and cardSize()'s height cap below is this same
 // constant — one export keeps them agreeing by construction instead of by
 // coincidence.
-export const MAX_NODE_H = 60;
+export const MAX_NODE_H = 68;
 
 const PAD_X = 9; // horizontal padding inside the card, each side
-const PHOTO_SPACE = 40; // photo circle + gap, when a thumbnail is present
-const NAME_FONT = "600 13px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif";
-const LIFE_FONT = "10px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif";
+const PHOTO_SPACE = 48; // photo circle + gap, when a thumbnail is present
+const NAME_FAMILY = "Georgia, 'Times New Roman', serif";
+const NAME_FONT = "700 15px " + NAME_FAMILY;
+const LIFE_FONT = "11px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif";
 const BADGE_FONT = "700 9px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif";
 
 export interface CardSize {
@@ -85,7 +86,7 @@ function cardMetrics(p: CardPerson): CardMetrics {
   );
   const lines = 1 + (line2 ? 1 : 0) + (lifespan ? 1 : 0);
   let h = lines === 1 ? 34 : lines === 2 ? 48 : MAX_NODE_H;
-  if (hasPhoto) h = Math.max(h, 46); // the 17px-radius photo circle needs room
+  if (hasPhoto) h = Math.max(h, 54);
   const maxTextW = w - PAD_X * 2 - photoW;
   const metrics: CardMetrics = {
     hasPhoto,
@@ -203,10 +204,18 @@ export function drawCard(
   g: d3.Selection<SVGGElement, unknown, null, undefined>,
   person: CardPerson,
   P: Palette,
-  tag?: string
+  tag?: string,
+  focused = false
 ) {
   const sexColor = person.sex === "M" ? P.borderM : person.sex === "F" ? P.borderF : P.borderU;
   const { w, h, line1, line2, lifespan } = cardMetrics(person);
+  if (focused) {
+    g.append("rect")
+      .attr("x", -w / 2 - 3).attr("y", -h / 2 - 3)
+      .attr("width", w + 6).attr("height", h + 6)
+      .attr("rx", 11).attr("fill", "none")
+      .attr("stroke", P.marriage).attr("stroke-width", 2);
+  }
 
   g.append("rect")
     .attr("x", -w / 2)
@@ -224,12 +233,14 @@ export function drawCard(
     // "m. Wilhelmina") must not overflow the badge rect.
     const tw = Math.ceil(textWidth(tag, BADGE_FONT)) + 10;
     const bx = -w / 2 + 6;
-    const by = -h / 2 - 8;
+    // Mostly above the card: any lower and it covers the top of the name.
+    const by = -h / 2 - 13;
     g.append("rect").attr("x", bx).attr("y", by).attr("width", tw).attr("height", 16).attr("rx", 8).attr("fill", P.marriage);
     g.append("text")
       .attr("x", bx + tw / 2)
       .attr("y", by + 11)
       .attr("text-anchor", "middle")
+      .attr("font-family", "ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif")
       .attr("font-size", 9)
       .attr("font-weight", 700)
       .attr("fill", P.badgeText)
@@ -239,8 +250,8 @@ export function drawCard(
   // Optional profile thumbnail on the left; text shifts right to make room.
   const hasPhoto = !!person.photo_url;
   if (hasPhoto) {
-    const r = 17;
-    const cx = -w / 2 + 22;
+    const r = 20;
+    const cx = -w / 2 + 27;
     const clipId = `card-photo-${photoClipSeq++}`;
     g.append("clipPath").attr("id", clipId).append("circle").attr("cx", cx).attr("cy", 0).attr("r", r);
     g.append("image")
@@ -273,8 +284,9 @@ export function drawCard(
       .attr("text-anchor", anchor)
       .attr("x", textX)
       .attr("y", y)
-      .attr("font-size", 13)
-      .attr("font-weight", 600)
+      .attr("font-family", NAME_FAMILY)
+      .attr("font-size", 15)
+      .attr("font-weight", 700)
       .attr("fill", nameFill)
       .text(text);
 
@@ -284,16 +296,17 @@ export function drawCard(
       .attr("text-anchor", anchor)
       .attr("x", textX)
       .attr("y", y)
-      .attr("font-size", 10)
+      .attr("font-family", "ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif")
+      .attr("font-size", 11)
       .attr("fill", P.muted)
       .text(lifespan);
 
   if (line2) {
     // Two name lines (given over surname), with the lifespan below when present.
-    const y1 = lifespan ? -13 : -4;
+    const y1 = lifespan ? -15 : -4;
     name(line1, y1);
-    name(line2, y1 + 15);
-    if (lifespan) life(y1 + 29);
+    name(line2, y1 + 17);
+    if (lifespan) life(y1 + 33);
   } else {
     // Single name line (no surname).
     name(line1, lifespan ? -3 : 4);
@@ -331,6 +344,11 @@ export interface ChartBounds {
   maxY: number;
 }
 
+export interface ChartZoom {
+  scaleBy: (factor: number) => void;
+  fitToView: () => void;
+}
+
 /** Shared pan/zoom + fit-to-view wiring for a chart's <svg>, identical for both
  * charts:
  *
@@ -348,6 +366,8 @@ export interface ChartBounds {
  */
 export function setupChartViewport(opts: {
   svgEl: SVGSVGElement;
+  controlsRef: { current: ChartZoom | null };
+  percent: { current: HTMLOutputElement | null };
   /** Group the pan/zoom transform is written to. */
   zoomTarget: d3.Selection<SVGGElement, unknown, null, undefined>;
   bounds: ChartBounds;
@@ -373,6 +393,10 @@ export function setupChartViewport(opts: {
     .on("zoom", (event) => {
       zoomTarget.attr("transform", event.transform.toString());
       savedTransform.current = event.transform;
+      if (opts.percent.current) {
+        const value = Math.round(event.transform.k * 100) + "%";
+        if (opts.percent.current.value !== value) opts.percent.current.value = value;
+      }
     });
   svg.call(zoom);
 
@@ -389,12 +413,13 @@ export function setupChartViewport(opts: {
     const margin = 60;
     const w = bounds.maxX - bounds.minX || 1;
     const h = bounds.maxY - bounds.minY || 1;
-    const scale = Math.min(1.2, vw / (w + margin * 2), vh / (h + margin * 2));
+    // Reserve real screen pixels for the toolbar even on very deep trees.
+    const scale = Math.min(1.4, vw / (w + margin * 2), Math.max(1, vh - 2 * Math.min(margin, vh / 4)) / h);
     admitScale(scale);
     const tx = vw / 2 - ((bounds.minX + bounds.maxX) / 2) * scale;
     const ty =
       fitAnchor === "top"
-        ? margin - bounds.minY * scale
+        ? Math.min(margin, vh / 4) - bounds.minY * scale
         : vh / 2 - ((bounds.minY + bounds.maxY) / 2) * scale;
     svg.call(zoom.transform, d3.zoomIdentity.translate(tx, ty).scale(scale));
   };
@@ -407,6 +432,10 @@ export function setupChartViewport(opts: {
     fitToView();
   }
 
+  opts.controlsRef.current = {
+    scaleBy: (factor) => svg.call(zoom.scaleBy, factor),
+    fitToView,
+  };
   let fitRaf = 0;
   let firstObserve = true;
   const resizeObserver = new ResizeObserver(() => {
@@ -423,6 +452,8 @@ export function setupChartViewport(opts: {
     zoom,
     fitToView,
     cleanup: () => {
+      opts.controlsRef.current = null;
+      svg.on(".zoom", null);
       resizeObserver.disconnect();
       cancelAnimationFrame(fitRaf);
     },

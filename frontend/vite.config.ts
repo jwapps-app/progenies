@@ -23,13 +23,13 @@ export default defineConfig(({ mode, command }) => {
       ? [
           VitePWA({
             registerType: "autoUpdate",
-            includeAssets: ["favicon.svg", "apple-touch-icon.png"],
+            includeAssets: ["heritage.webp", "favicon.svg", "apple-touch-icon.png"],
             manifest: {
               name: `${appName} — Genealogy`,
               short_name: appName,
               description: "Multi-tree genealogy and family tree explorer",
               theme_color: "#1e3a5f",
-              background_color: "#f8fafc",
+              background_color: "#faf7f0",
               display: "standalone",
               start_url: "/",
               icons: [

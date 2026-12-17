@@ -1,3 +1,5 @@
+import ZoomBar from "./ZoomBar";
+import type { ChartZoom } from "./chartCard";
 import { useEffect, useRef } from "react";
 import * as d3 from "d3";
 import type { TreeNode } from "../../types";
@@ -74,8 +76,13 @@ function computeBloodline(root: TreeNode): Set<string> {
   return ids;
 }
 
-const SPOUSE_GAP = 18; // gap between a person and an adjacent spouse box
-const SIBLING_GAP = 26; // gap between adjacent sibling subtrees
+// Gap between a person and an adjacent spouse box. It has to hold the marriage
+// rings; in the left-to-right layout the couple is stacked, so it also has to hold
+// the lower card's badge and the upper card's "+" button.
+const spouseGap = () => (HORIZONTAL ? 44 : 26);
+// Gap between adjacent sibling subtrees. Left-to-right stacks them, so it has to fit
+// one card's "+" button above the next card's badge.
+const siblingGap = () => (HORIZONTAL ? 40 : 26);
 const UNION_GAP = 50; // gap between the child-bands of different unions
 // Cards autosize (see chartCard.cardSize); layout GEOMETRY (row step, bar
 // positions) uses fixed allowances — the shared MAX card extents — so rows and
@@ -225,6 +232,7 @@ type Link =
         x: number;
         toY: number;
         ext?: number; // target box's generation extent (wife drops)
+        half?: number; // half the wife's card along the row (places her rings)
         wife?: boolean;
         unmarried?: boolean;
         divorced?: boolean;
@@ -366,7 +374,7 @@ function packChildren(children: TreeNode[], depth: number): Band {
     links.push(...placed.links);
     centers.push(cursor + cb.centerX);
     cursor += cb.width;
-    if (i < children.length - 1) cursor += SIBLING_GAP;
+    if (i < children.length - 1) cursor += siblingGap();
   });
   return { boxes, links, width: cursor, centers };
 }
@@ -468,7 +476,7 @@ function layout(node: TreeNode, depth: number): Block {
     if (d.spouse) {
       // Distance between the two box CENTRES: half of each (autosized) box
       // plus the gap; the couple midpoint stays over the children band.
-      const pairDist = acrossOf(node) / 2 + SPOUSE_GAP + acrossOf(d.spouse) / 2;
+      const pairDist = acrossOf(node) / 2 + spouseGap() + acrossOf(d.spouse) / 2;
       const leftX = bc - pairDist / 2;
       const rightX = bc + pairDist / 2;
       // The man takes the smaller across-coordinate, which renders as the LEFT of
@@ -509,6 +517,7 @@ function layout(node: TreeNode, depth: number): Block {
     x: number;
     toY: number;
     ext?: number;
+    half?: number;
     wife?: boolean;
     unmarried?: boolean;
     divorced?: boolean;
@@ -524,7 +533,7 @@ function layout(node: TreeNode, depth: number): Block {
     // Centre distance for the adjacent (inner) couple, from the two boxes'
     // actual sizes.
     const innerWifeX = d.spouse
-      ? dir * (acrossOf(node) / 2 + SPOUSE_GAP + acrossOf(d.spouse) / 2)
+      ? dir * (acrossOf(node) / 2 + spouseGap() + acrossOf(d.spouse) / 2)
       : 0;
     let bandLeft: number;
     if (inner && d.spouse && d.band.centers.length) {
@@ -532,7 +541,7 @@ function layout(node: TreeNode, depth: number): Block {
       const centered = coupleMid - bandMid(d.band);
       bandLeft = goRight ? Math.max(centered, 0) : Math.min(centered, -d.band.width);
     } else {
-      bandLeft = goRight ? start + SIBLING_GAP : start - SIBLING_GAP - d.band.width;
+      bandLeft = goRight ? start + siblingGap() : start - siblingGap() - d.band.width;
     }
     pushShifted(d.band, bandLeft);
     const childXs = d.band.centers.map((c) => c + bandLeft);
@@ -549,7 +558,7 @@ function layout(node: TreeNode, depth: number): Block {
       wifeX = innerWifeX;
       const coupleMid = wifeX / 2;
       boxes.push({ x: wifeX, y, person: d.spouse, isSpouse: true, tag: unionTag(d.ordinal, d.unmarried, d.divorced), coupleWith: node.id });
-      links.push({ kind: "marriage", x1: 0, x2: wifeX, y, ext1: goRight ? acrossOf(node) : acrossOf(d.spouse), ext2: goRight ? acrossOf(d.spouse) : acrossOf(node), aId: node.id, bId: d.spouse.id, unmarried: d.unmarried, divorced: d.divorced });
+      links.push({ kind: "marriage", x1: 0, x2: wifeX, y, ext1: acrossOf(node), ext2: acrossOf(d.spouse), aId: node.id, bId: d.spouse.id, unmarried: d.unmarried, divorced: d.divorced });
       if (childXs.length) links.push({ kind: "family", sourceX: coupleMid, sourceY: y, childXs, childIds: d.childIds, childTopY, childTops: d.childTops, dotted: d.gap, aId: node.id, bId: d.spouse.id });
     } else if (d.spouse) {
       // Outer wife: gold marriage line routed ABOVE the boxes. She sits just past
@@ -560,13 +569,13 @@ function layout(node: TreeNode, depth: number): Block {
       const wifeHalf = acrossOf(d.spouse) / 2;
       wifeX = childXs.length
         ? goRight
-          ? bandLeft + d.band.width + SPOUSE_GAP + wifeHalf
-          : bandLeft - SPOUSE_GAP - wifeHalf
+          ? bandLeft + d.band.width + spouseGap() + wifeHalf
+          : bandLeft - spouseGap() - wifeHalf
         : goRight
-          ? start + SIBLING_GAP + wifeHalf
-          : start - SIBLING_GAP - wifeHalf;
+          ? start + siblingGap() + wifeHalf
+          : start - siblingGap() - wifeHalf;
       boxes.push({ x: wifeX, y, person: d.spouse, isSpouse: true, tag: unionTag(d.ordinal, d.unmarried, d.divorced), coupleWith: node.id });
-      aboveDrops.push({ x: wifeX, toY: y - genOf(d.spouse) / 2, ext: genOf(d.spouse), wife: true, unmarried: d.unmarried, divorced: d.divorced });
+      aboveDrops.push({ x: wifeX, toY: y - genOf(d.spouse) / 2, ext: genOf(d.spouse), half: wifeHalf, wife: true, unmarried: d.unmarried, divorced: d.divorced });
       if (childXs.length) {
         aboveDrops.push({ x: bc, toY: sibY });
         links.push({ kind: "family", sourceX: bc, sourceY: sibY, childXs, childTopY, childTops: d.childTops, dotted: d.gap });
@@ -644,6 +653,8 @@ export default function DescendantPyramid({
   onToggleAncestry,
   orientation = "vertical",
 }: Props) {
+  const controlsRef = useRef<ChartZoom | null>(null);
+  const percent = useRef<HTMLOutputElement>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
   // Preserve the user's pan/zoom across redraws of the SAME view (data edits,
   // theme changes): remember the last transform and only fit-to-view when the
@@ -830,14 +841,15 @@ export default function DescendantPyramid({
     const drawRing = (cx: number, cy: number, divorced = false) => {
       const [rx, ry] = sw(cx, cy);
       const rg = linkLayer.append("g").attr("transform", `translate(${rx},${ry})`);
-      rg.append("text")
-        .attr("text-anchor", "middle")
-        .attr("dy", "0.35em")
-        .attr("font-size", 13)
-        .attr("fill", P.marriage)
-        .text(divorced ? "⚮" : "⚭")
-        .append("title")
-        .text(divorced ? "Divorced" : "Married");
+      rg.append("title").text(divorced ? "Divorced" : "Married");
+      for (const x of [-3, 3]) {
+        rg.append("circle").attr("cx", x).attr("cy", 0).attr("r", 4.4)
+          .attr("stroke", P.marriage).attr("stroke-width", 1.5).attr("fill", "none");
+      }
+      if (divorced) {
+        rg.append("path").attr("d", "M-4,7L4,-7")
+          .attr("stroke", P.marriage).attr("stroke-width", 1.8);
+      }
       ringEls.push({ el: rg, x: cx, y: cy });
     };
     for (const l of block.links) {
@@ -868,7 +880,13 @@ export default function DescendantPyramid({
       linkEls.push({ el, childEl, link: l, bounds: linkBounds(l) });
 
       // Marriage ring above every MARRIED couple's connection (⚮ if divorced).
-      if (l.kind === "marriage" && !l.unmarried) drawRing((l.x1 + l.x2) / 2, l.y - 13, l.divorced);
+      // Centred in the space BETWEEN the cards, which is not halfway between the two
+      // people when their cards differ in width. Stacked couples (left-to-right
+      // layout) push it further along, clear of the "+" button.
+      if (l.kind === "marriage" && !l.unmarried) {
+        const [from, to] = marriageSpan(l);
+        drawRing((from + to) / 2, l.y - (horizontal ? 20 : 13), l.divorced);
+      }
       if (l.kind === "crosslink" && !l.unmarried) {
         // ⚭ sits on the rail: above the children (with kids) or on the U-turn rail.
         const lane = l.lane ?? 0;
@@ -881,11 +899,20 @@ export default function DescendantPyramid({
           // Must match the rail Y in linkPath (just below the HIGHER box).
           const topGen = l.ay <= l.by ? (l.aGen ?? genExt()) : (l.bGen ?? genExt());
           const railY = Math.min(l.ay, l.by) + topGen / 2 + 18 + lane * 26;
-          drawRing((l.ax + l.bx) / 2, railY - 13, l.divorced);
+          drawRing((l.ax + l.bx) / 2, railY - 9, l.divorced);
         }
       }
       if (l.kind === "comb")
-        for (const dr of l.drops) if (dr.wife && !dr.unmarried) drawRing(dr.x, dr.toY - 8, dr.divorced);
+        for (const dr of l.drops) {
+          if (!dr.wife || dr.unmarried) continue;
+          // Left-to-right: on the line into her card. Top-down: under the bar, just
+          // past her card's near edge, because her badge sits where the line lands.
+          if (horizontal) drawRing(dr.x, dr.toY - 11, dr.divorced);
+          else {
+            const towardHusband = Math.sign(l.husbandX - dr.x);
+            drawRing(dr.x + towardHusband * ((dr.half ?? 0) + 13), l.barY + 10, dr.divorced);
+          }
+        }
     }
 
     const nodeLayer = g.append("g");
@@ -904,7 +931,7 @@ export default function DescendantPyramid({
           event.stopPropagation();
           if (clickable) onSelect(box.person.id);
         });
-      drawCard(gBox, box.person, P, box.tag);
+      drawCard(gBox, box.person, P, box.tag, box.person === root);
       controls.push({
         el: gBox.node()!,
         x: bx,
@@ -1056,7 +1083,7 @@ export default function DescendantPyramid({
       // boxes collide with a main-tree box (or an already-placed graft) — so a
       // married-in spouse's family can never land on top of unrelated people.
       const hits = (ax: number, ay: number, ox: number, oy: number) =>
-        Math.abs(ax - ox) < MAX_NODE_WIDTH + SIBLING_GAP && Math.abs(ay - oy) < MAX_NODE_H + 8;
+        Math.abs(ax - ox) < MAX_NODE_WIDTH + siblingGap() && Math.abs(ay - oy) < MAX_NODE_H + 8;
       const collides = (dyTry: number) =>
         graftBoxes.some((gbx) => {
           const ax = gbx.x + dx;
@@ -1197,6 +1224,8 @@ export default function DescendantPyramid({
     // whole tree on a new root/orientation, and re-fits whenever the available
     // space changes (e.g. the detail panel docks/undocks, or the window resizes).
     const vp = setupChartViewport({
+      controlsRef,
+      percent,
       svgEl,
       zoomTarget: gZoom,
       bounds: { minX, maxX, minY, maxY },
@@ -1423,7 +1452,20 @@ export default function DescendantPyramid({
     applyHighlights();
   }, [highlightIds]);
 
-  return <svg ref={svgRef} className="h-full w-full" />;
+  return (
+    <>
+      <svg ref={svgRef} className="family-chart h-full w-full" />
+      <ZoomBar controls={controlsRef} percent={percent} />
+    </>
+  );
+}
+
+/** The space between a couple's two cards: from the first card's inner edge to the
+ * second's. Each end is inset by ITS OWN card (the two can differ in size). */
+function marriageSpan(l: Extract<Link, { kind: "marriage" }>): [number, number] {
+  return l.x1 <= l.x2
+    ? [l.x1 + (l.ext1 ?? 0) / 2, l.x2 - (l.ext2 ?? 0) / 2]
+    : [l.x2 + (l.ext2 ?? 0) / 2, l.x1 - (l.ext1 ?? 0) / 2];
 }
 
 /** Build a link's full SVG path, distorting every point through `D` (identity by
@@ -1471,13 +1513,9 @@ function linkPath(
     return { d, width: 1.5 };
   }
   if (l.kind === "marriage") {
-    // Inset each end to ITS box's inner edge (the two boxes can differ in size).
-    const [loX, loExt, hiX, hiExt] =
-      l.x1 <= l.x2
-        ? [l.x1, l.ext1 ?? 0, l.x2, l.ext2 ?? 0]
-        : [l.x2, l.ext2 ?? 0, l.x1, l.ext1 ?? 0];
-    const a = loX + (anchorToCenter ? 0 : loExt / 2);
-    const b = hiX - (anchorToCenter ? 0 : hiExt / 2);
+    const [a, b] = anchorToCenter
+      ? [Math.min(l.x1, l.x2), Math.max(l.x1, l.x2)]
+      : marriageSpan(l);
     return { d: `M${P(a, l.y)}L${P(b, l.y)}`, width: 2 };
   }
   if (l.kind === "crosslink") {

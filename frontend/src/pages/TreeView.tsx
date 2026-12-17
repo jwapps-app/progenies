@@ -6,7 +6,7 @@ import DescendantPyramid, {
 } from "../components/visualizations/DescendantPyramid";
 import AncestorChart from "../components/visualizations/AncestorChart";
 import Modal from "../components/ui/Modal";
-import ThemeToggle from "../components/ui/ThemeToggle";
+import { AppBar, Icon, Popover } from "../components/ui/Heritage";
 import { useTheme } from "../store/theme";
 import { usePhotoCache } from "../hooks/usePhotos";
 import { buildParentMap, describeRelationship, relationshipPath } from "../utils/relationship";
@@ -115,6 +115,7 @@ export default function TreeViewPage() {
   // defaulting to "owner" briefly offered edit controls on shared trees.
   const [treeRole, setTreeRole] = useState<string>("viewer");
   const [ownerUsername, setOwnerUsername] = useState<string | null>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
   const [treeName, setTreeName] = useState<string>("");
   const canEdit = treeRole !== "viewer";
   const [importing, setImporting] = useState(false);
@@ -248,7 +249,7 @@ export default function TreeViewPage() {
   }
 
   function handleExportImage() {
-    const svg = document.querySelector("main svg") as SVGSVGElement | null;
+    const svg = document.querySelector("main svg.family-chart") as SVGSVGElement | null;
     if (!svg) return;
     const bg = theme === "dark" ? "#0b1220" : "#ffffff";
     exportChartPng(svg, `family-tree-${viewMode}.png`, bg).catch((err) =>
@@ -1212,13 +1213,10 @@ export default function TreeViewPage() {
 
   return (
     <div className="flex h-full flex-col">
-      <header className="flex flex-wrap items-center gap-3 border-b border-gray-200 bg-white px-4 py-3 dark:border-slate-700 dark:bg-slate-800">
-        <Link to="/" className="text-sm font-medium text-brand hover:underline dark:text-brand-soft">
-          ← Trees
-        </Link>
+      <AppBar title={treeName || "Family tree"}
+        onLayoutChange={() => treeId && setOrientation(effectiveOrientation(treeId))}>
         {individuals.length > 0 && (
-          <div className="flex items-center gap-2">
-            <div className="relative">
+            <div className="relative person-search">
               <input
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
@@ -1226,18 +1224,18 @@ export default function TreeViewPage() {
                   if (e.key === "Escape") setSearch("");
                   if (e.key === "Enter" && searchMatches[0]) goToPerson(searchMatches[0].id);
                 }}
-                placeholder="🔍 Find a person…"
+                aria-label="Find a person" placeholder="Find a person…"
                 className="w-44 rounded-lg border border-gray-300 px-3 py-1.5 text-sm focus:border-brand focus:outline-none dark:border-slate-600 dark:bg-slate-700 dark:text-slate-100"
               />
               {search.trim() && (
-                <ul className="absolute z-30 mt-1 max-h-72 w-64 overflow-auto rounded-lg border border-gray-200 bg-white py-1 shadow-lg dark:border-slate-600 dark:bg-slate-800">
+                <ul className="absolute right-0 z-30 mt-1 max-h-[45dvh] w-64 overflow-auto rounded-lg border border-gray-200 bg-white py-1 shadow-lg dark:border-slate-600 dark:bg-slate-800">
                   {searchMatches.length === 0 ? (
                     <li className="px-3 py-2 text-sm text-gray-400 dark:text-slate-500">No matches</li>
                   ) : (
                     searchMatches.map((p) => (
                       <li key={p.id}>
                         <button
-                          onMouseDown={() => goToPerson(p.id)}
+                          onClick={() => goToPerson(p.id)}
                           className="block w-full px-3 py-1.5 text-left text-sm hover:bg-gray-100 dark:hover:bg-slate-700"
                         >
                           <span className="text-gray-800 dark:text-slate-100">{displayName(p)}</span>
@@ -1253,46 +1251,44 @@ export default function TreeViewPage() {
                 </ul>
               )}
             </div>
-            <button
-              onClick={() => rootParentId && setRootId(rootParentId)}
-              disabled={!rootParentId}
-              title={rootParentId ? "Show this person's parent (up a level)" : "Already at the top of the tree"}
-              className="rounded-lg border border-gray-300 dark:border-slate-600 px-2.5 py-1.5 text-sm font-medium text-gray-700 dark:text-slate-200 hover:bg-gray-100 dark:hover:bg-slate-700 disabled:opacity-40"
-            >
-              ▲ Up
-            </button>
-            <button
-              onClick={showWholeTree}
-              title="Show the whole tree (top ancestor)"
-              className="rounded-lg border border-gray-300 dark:border-slate-600 px-2.5 py-1.5 text-sm font-medium text-gray-700 dark:text-slate-200 hover:bg-gray-100 dark:hover:bg-slate-700"
-            >
-              ⌂ Whole tree
-            </button>
-            <label className="text-sm font-medium text-gray-600 dark:text-slate-300">Root person</label>
-            <RootPersonSelect people={sortedIndividuals} value={rootId ?? ""} onChange={onRootChange} />
-            <div
-              className="flex rounded-lg bg-gray-100 p-0.5 text-xs font-medium dark:bg-slate-700"
-              title="Show descendants (down) or ancestors (up)"
-            >
-              {(
-                [
-                  ["descendants", "↓ Descendants"],
-                  ["ancestors", "↑ Ancestors"],
-                ] as const
-              ).map(([m, label]) => (
-                <button
-                  key={m}
-                  onClick={() => setViewMode(m)}
-                  className={`rounded-md px-2 py-1 ${
-                    viewMode === m
-                      ? "bg-white text-brand shadow dark:bg-slate-900 dark:text-brand-soft"
-                      : "text-gray-500 dark:text-slate-400"
-                  }`}
-                >
-                  {label}
+        )}
+      </AppBar>
+      <nav className="tree-tools" aria-label="Tree controls">
+        <Link to="/" className="back-link">← Trees</Link>
+        {individuals.length > 0 && (
+          <>
+            <div className="switch">
+              {(["descendants", "ancestors"] as const).map(mode => (
+                <button key={mode} aria-pressed={viewMode === mode} onClick={() => setViewMode(mode)}>
+                  {mode === "descendants" ? "Descendants" : "Ancestors"}
                 </button>
               ))}
             </div>
+            <button className="whole" onClick={showWholeTree}>⌂ Whole tree</button>
+          </>
+        )}
+        <div className="grow" />
+        {!canEdit && <span className="role-label" title={ownerUsername ? "Shared by " + ownerUsername : undefined}>Read-only</span>}
+        {canEdit && (
+          <button className="primary" onClick={() => setModal("add")}>+ Add person</button>
+        )}
+        {/* An emptied tree has no Tools menu, and that is when Undo matters most. */}
+        {canEdit && !loading && individuals.length === 0 && undoStack.length > 0 && (
+          <button className="trigger" onClick={handleUndo} disabled={busy}>
+            Undo · {undoStack[undoStack.length - 1].label}
+          </button>
+        )}
+        {individuals.length > 0 && (
+          <Popover label="Tree tools" trigger={<>Tools
+            {canEdit && (duplicates.length > 0 || warnings.length > 0) && (
+              <span className="tool-count" title="Duplicates and data issues">{duplicates.length + warnings.length}</span>
+            )}
+            <Icon name="down" /></>}>
+            <label>Root person
+              <RootPersonSelect people={sortedIndividuals} value={rootId ?? ""} onChange={onRootChange} />
+            </label>
+            <button disabled={!rootParentId} onClick={() => rootParentId && setRootId(rootParentId)}>Up one generation</button>
+            <button className="mobile-whole" onClick={showWholeTree}>Whole tree</button>
             {viewMode === "descendants" && (
               <>
                 <label
@@ -1322,128 +1318,42 @@ export default function TreeViewPage() {
                   </select>
                 </label>
                 <button
-                  onClick={toggleOrientation}
+                  data-keep-open onClick={toggleOrientation}
                   title="Switch between top-down and left-to-right layout (remembered for this tree)"
                   className="flex items-center gap-1.5 rounded-lg border border-gray-300 px-2.5 py-1.5 text-sm text-gray-600 hover:bg-gray-100 dark:border-slate-600 dark:text-slate-300 dark:hover:bg-slate-700"
                 >
-                  {orientation === "vertical" ? "⬇ Top-down" : "➡ Left-right"}
+                  {orientation === "vertical" ? "Top-down" : "Left-right"}
                 </button>
               </>
             )}
-          </div>
-        )}
 
-        <div className="ml-auto flex items-center gap-2">
-          {canEdit && (duplicates.length > 0 || dismissedDuplicates.length > 0) && (
-            <button
-              onClick={() => setModal("duplicates")}
-              title={
-                duplicates.length > 0
-                  ? `${duplicates.length} possible duplicate(s)`
-                  : "Review dismissed duplicates"
-              }
-              className={`rounded-lg border px-2.5 py-1.5 text-sm font-medium ${
-                duplicates.length > 0
-                  ? "border-gray-300 text-gray-700 hover:bg-gray-100 dark:border-slate-600 dark:text-slate-200 dark:hover:bg-slate-700"
-                  : "border-gray-200 text-gray-400 hover:bg-gray-100 dark:border-slate-700 dark:text-slate-500 dark:hover:bg-slate-700"
-              }`}
-            >
-              ⧉ {duplicates.length > 0 ? duplicates.length : ""}
-            </button>
-          )}
-          {canEdit && (warnings.length > 0 || dismissedWarnings.length > 0) && (
-            <button
-              onClick={() => setModal("warnings")}
-              title={
-                warnings.length > 0
-                  ? `${warnings.length} possible data issue(s)`
-                  : "Review dismissed data issues"
-              }
-              className={`rounded-lg border px-2.5 py-1.5 text-sm font-medium ${
-                warnings.length > 0
-                  ? "border-amber-300 text-amber-700 hover:bg-amber-50 dark:border-amber-800 dark:text-amber-300 dark:hover:bg-amber-950/40"
-                  : "border-gray-200 text-gray-400 hover:bg-gray-100 dark:border-slate-700 dark:text-slate-500 dark:hover:bg-slate-700"
-              }`}
-            >
-              ⚠ {warnings.length > 0 ? warnings.length : ""}
-            </button>
-          )}
-          {!canEdit && (
-            <span
-              title={
-                ownerUsername
-                  ? `Read-only — shared with you by ${ownerUsername}`
-                  : "Read-only access"
-              }
-              className="rounded-lg border border-gray-200 bg-gray-50 px-2.5 py-1.5 text-sm font-medium text-gray-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400"
-            >
-              👁 Read-only
-            </span>
-          )}
-          {individuals.length > 0 && (
-            <button
-              onClick={() => setModal("stats")}
-              title="Tree statistics"
-              className="rounded-lg border border-gray-300 px-2.5 py-1.5 text-sm font-medium text-gray-700 hover:bg-gray-100 dark:border-slate-600 dark:text-slate-200 dark:hover:bg-slate-700"
-            >
-              📊
-            </button>
-          )}
-          <ThemeToggle />
-          {canEdit && (
-            <button
-              onClick={handleUndo}
-              disabled={undoStack.length === 0 || busy}
-              title={
-                undoStack.length > 0
-                  ? `Undo: ${undoStack[undoStack.length - 1].label}`
-                  : "Nothing to undo"
-              }
-              className="rounded-lg border border-gray-300 dark:border-slate-600 px-3 py-1.5 text-sm font-medium text-gray-700 dark:text-slate-200 hover:bg-gray-100 dark:hover:bg-slate-700 disabled:opacity-40"
-            >
-              ↶ Undo
-            </button>
-          )}
-          {canEdit && (
-            <button
-              onClick={() => setModal("add")}
-              className="rounded-lg bg-brand px-3 py-1.5 text-sm font-medium text-white hover:bg-brand-light"
-            >
-              + Add person
-            </button>
-          )}
-          {canEdit && (
-            <label className="cursor-pointer rounded-lg border border-gray-300 dark:border-slate-600 px-3 py-1.5 text-sm font-medium text-gray-700 dark:text-slate-200 hover:bg-gray-100 dark:hover:bg-slate-700">
-              {importing ? "Importing…" : "Import GEDCOM"}
-              <input
-                type="file"
-                accept=".ged,.gedcom,text/plain"
-                onChange={handleImport}
-                disabled={importing}
-                className="hidden"
-              />
-            </label>
-          )}
-          {individuals.length > 0 && (
-            <button
-              onClick={handleExportImage}
-              title="Download the current chart as a PNG image"
-              className="rounded-lg border border-gray-300 dark:border-slate-600 px-3 py-1.5 text-sm font-medium text-gray-700 dark:text-slate-200 hover:bg-gray-100 dark:hover:bg-slate-700"
-            >
-              Export image
-            </button>
-          )}
-          {treeId && individuals.length > 0 && (
-            <button
-              onClick={handleExportGedcom}
-              title="Download this tree as a GEDCOM (.ged) file"
-              className="rounded-lg border border-gray-300 dark:border-slate-600 px-3 py-1.5 text-sm font-medium text-gray-700 dark:text-slate-200 hover:bg-gray-100 dark:hover:bg-slate-700"
-            >
-              Export GEDCOM
-            </button>
-          )}
-        </div>
-      </header>
+            <button onClick={() => setModal("stats")}>Tree statistics</button>
+            {canEdit && (duplicates.length > 0 || dismissedDuplicates.length > 0) && (
+              <button onClick={() => setModal("duplicates")}>Duplicates ({duplicates.length})</button>
+            )}
+            {canEdit && (warnings.length > 0 || dismissedWarnings.length > 0) && (
+              <button onClick={() => setModal("warnings")}>Data issues ({warnings.length})</button>
+            )}
+            {canEdit && (
+              <button onClick={handleUndo} disabled={!undoStack.length || busy}>
+                Undo{undoStack.length ? " · " + undoStack[undoStack.length - 1].label : ""}
+              </button>
+            )}
+          </Popover>
+        )}
+        {(canEdit || individuals.length > 0) && (
+          <Popover label={canEdit ? "Import and export" : "Export"} trigger={<>{importing ? "Importing…" : !individuals.length ? "Import" : canEdit ? "Files" : "Export"} <Icon name="down" /></>}>
+            {individuals.length > 0 && (
+              <>
+                <button onClick={handleExportImage} disabled={!(viewMode === "ancestors" ? ancestorChart : descendantChart)}>Export image (PNG)</button>
+                <button onClick={handleExportGedcom}>Export GEDCOM</button>
+              </>
+            )}
+            {canEdit && <button disabled={importing} onClick={() => fileInput.current?.click()}>Import GEDCOM</button>}
+          </Popover>
+        )}
+        {canEdit && <input ref={fileInput} type="file" accept=".ged,.gedcom,text/plain" onChange={handleImport} disabled={importing} hidden />}
+      </nav>
 
       {(error ?? chartError) && (
         <p role="alert" className="bg-red-50 px-4 py-2 text-sm text-red-700 dark:bg-red-950/50 dark:text-red-300">
@@ -1512,8 +1422,8 @@ export default function TreeViewPage() {
         </div>
       )}
 
-      <main className="flex flex-1 overflow-hidden bg-slate-50 dark:bg-slate-900">
-        <div className="relative min-w-0 flex-1">
+      <main className="workspace flex flex-1 overflow-hidden">
+        <div className="chart-canvas relative min-h-0 min-w-0 flex-1">
         {loading ? (
           <Centered>Loading…</Centered>
         ) : individuals.length === 0 ? (
@@ -1573,7 +1483,7 @@ export default function TreeViewPage() {
         )}
 
         {(viewMode === "ancestors" ? ancestorChart : descendantChart) && (
-          <div className="pointer-events-none absolute bottom-3 left-3 rounded-lg bg-white/80 px-3 py-1.5 text-xs text-gray-500 shadow dark:bg-slate-800/80 dark:text-slate-400">
+          <div className="pointer-events-none absolute bottom-3 right-3 hidden xl:block rounded-lg bg-white/80 px-3 py-1.5 text-xs text-gray-500 shadow dark:bg-slate-800/80 dark:text-slate-400">
             {viewMode === "ancestors"
               ? "Ancestors fan upward · drag to pan · click a person to centre on them"
               : "Scroll to zoom · drag to pan · hover to magnify · click a person to focus their branch"}
@@ -1583,21 +1493,14 @@ export default function TreeViewPage() {
 
         {/* Detail / relations panel — docks beside the tree so it never covers it. */}
         {selected && (
-          <aside className="w-72 shrink-0 overflow-y-auto border-l border-gray-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-800">
-            <div className="mb-2 flex items-start justify-between">
-              <div className="flex items-center gap-2">
-                {selected.photo_url && (
-                  <img
-                    src={selected.photo_url}
-                    alt=""
-                    className="h-10 w-10 rounded-full object-cover ring-1 ring-gray-200 dark:ring-slate-600"
-                  />
-                )}
-                <h3 className="font-semibold text-gray-800 dark:text-slate-100">{displayName(selected)}</h3>
-              </div>
+          <aside className="person-panel shrink-0 overflow-y-auto">
+            <div className="relative mb-5 text-center">
+              {selected.photo_url && <img src={selected.photo_url} alt="" className="mx-auto mb-3 h-24 w-24 rounded-full object-cover" />}
+              <h3 className="heritage-title px-5 text-2xl">{displayName(selected)}</h3>
+              {canEdit && <button onClick={openEdit} className="mt-3 rounded-lg border px-3 py-1.5 text-sm dark:border-slate-600">Edit person</button>}
               <button
                 onClick={() => setSelectedId(null)}
-                className="text-gray-400 hover:text-gray-600 dark:text-slate-500 dark:hover:text-slate-300"
+                className="absolute right-0 top-0 p-1"
                 aria-label="Close"
               >
                 ✕
@@ -1821,7 +1724,7 @@ export default function TreeViewPage() {
                   >
                     Add descendant
                   </PanelButton>
-                  <PanelButton onClick={openEdit}>Edit</PanelButton>
+
                 </>
               )}
               <PanelButton onClick={openRelate}>Relationship…</PanelButton>
