@@ -2,39 +2,42 @@ import { FormEvent, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api } from "../api/client";
 import { useAuth } from "../store/auth";
+import type { RegistrationStatus } from "../types";
 import { APP_NAME, APP_TAGLINE } from "../branding";
 import ThemeToggle from "../components/ui/ThemeToggle";
 
 export default function LoginPage() {
   const navigate = useNavigate();
-  const { login, register, loading, error } = useAuth();
+  const { login, register, restore, signOutPending, loading, error } = useAuth();
   const [mode, setMode] = useState<"login" | "register">("login");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
   // Open registration exists only to create the FIRST (administrator) account;
   // after that the register tab is hidden and accounts come from the admin.
-  const [registrationOpen, setRegistrationOpen] = useState(false);
+  const [setup, setSetup] = useState<RegistrationStatus | null>(null);
+  const registrationOpen = setup?.open ?? false;
+  const [setupToken, setSetupToken] = useState("");
 
   useEffect(() => {
     api
-      .registrationOpen()
-      .then((open) => {
-        setRegistrationOpen(open);
-        if (open) setMode("register");
+      .registration()
+      .then((status) => {
+        setSetup(status);
+        if (status.open) setMode("register");
       })
-      .catch(() => setRegistrationOpen(false));
+      .catch(() => setSetup(null));
   }, []);
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setNotice(null);
     if (mode === "register") {
-      const ok = await register(username, password);
+      const ok = await register(username, password, setupToken.trim());
       if (ok) {
         setNotice("Administrator account created — please sign in.");
         setMode("login");
-        setRegistrationOpen(false);
+        setSetup(null);
       }
       return;
     }
@@ -76,6 +79,24 @@ export default function LoginPage() {
             No accounts exist yet — create the administrator account.
           </p>
         )}
+        {setup?.needs_configuration && (
+          <p className="mb-4 rounded-lg bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-950/40 dark:text-amber-300">
+            No accounts exist yet. To create the administrator account, set{" "}
+            <code>BOOTSTRAP_TOKEN</code> on the server, restart it and reload this page.
+          </p>
+        )}
+        {signOutPending && (
+          <div
+            role="alert"
+            className="mb-4 rounded-lg bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-950/40 dark:text-amber-300"
+          >
+            Sign-out isn't finished: the server couldn't be reached, so the session is still open
+            there. It will be closed the next time this page can connect.{" "}
+            <button type="button" onClick={() => void restore()} className="font-medium underline">
+              Try now
+            </button>
+          </div>
+        )}
 
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
@@ -101,6 +122,29 @@ export default function LoginPage() {
               className="w-full rounded-lg border border-gray-300 px-3 py-2 focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand dark:border-slate-600 dark:bg-slate-700 dark:text-slate-100"
             />
           </div>
+
+          {mode === "register" && setup?.token_required && (
+            <div>
+              <label
+                htmlFor="setup-token"
+                className="mb-1 block text-sm font-medium text-gray-700 dark:text-slate-200"
+              >
+                Setup token
+              </label>
+              <input
+                id="setup-token"
+                type="password"
+                value={setupToken}
+                onChange={(e) => setSetupToken(e.target.value)}
+                required
+                autoComplete="off"
+                className="w-full rounded-lg border border-gray-300 px-3 py-2 focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand dark:border-slate-600 dark:bg-slate-700 dark:text-slate-100"
+              />
+              <p className="mt-1 text-xs text-gray-500 dark:text-slate-400">
+                The <code>BOOTSTRAP_TOKEN</code> set on the server.
+              </p>
+            </div>
+          )}
 
           {error && <p className="text-sm text-red-600 dark:text-red-400">{error}</p>}
           {notice && <p className="text-sm text-green-700 dark:text-green-400">{notice}</p>}

@@ -10,6 +10,7 @@ function person(id: string, over: Partial<Individual> = {}): Individual {
     middle_name: null,
     surname: null,
     married_name: null,
+    name_suffix: null,
     nickname: null,
     sex: null,
     birth_date: null,
@@ -149,6 +150,104 @@ describe("describeRelationship", () => {
   });
 });
 
+/** A family whose children are all linked by `relation`. */
+function linked(
+  id: string,
+  husband: string | null,
+  wife: string | null,
+  kids: string[],
+  relation: string,
+  over: Partial<Family> = {}
+): Family {
+  const f = family(id, husband, wife, kids, over);
+  return { ...f, children: f.children.map((c) => ({ ...c, relation })) };
+}
+
+describe("links that aren't by birth", () => {
+  const label = (a: string, b: string, fams: Family[], ppl: Individual[] = []) =>
+    describeRelationship(a, b, index([...people, ...ppl]), fams).label;
+
+  it.each([
+    ["adopted", "adopted daughter", "adoptive father"],
+    ["foster", "foster daughter", "foster father"],
+    ["step", "stepdaughter", "stepfather"],
+  ])("names a %s child and parent", (relation, child, parent) => {
+    const fams = [linked("x", "dad", null, ["sister"], relation)];
+    expect(label("dad", "sister", fams)).toBe(child);
+    expect(label("sister", "dad", fams)).toBe(parent);
+  });
+
+  it("qualifies more distant relatives", () => {
+    const fams = [families[0], linked("x", "dad", "mom", ["me"], "adopted")];
+    expect(label("me", "grandpa", fams)).toBe("grandfather (by adoption)");
+    expect(label("grandpa", "me", fams)).toBe("grandson (by adoption)");
+  });
+
+  it("calls a birth child and a foster child foster siblings", () => {
+    const fams = [family("x", "dad", "mom", ["me"]), linked("y", "dad", "mom", ["sister"], "foster")];
+    expect(label("me", "sister", fams)).toBe("foster sister");
+  });
+
+  it("prefers blood unless another link is closer", () => {
+    // Raised by an uncle: he is the adoptive father, not "uncle".
+    const fams = [...families.slice(0, 2), linked("x", "uncle", null, ["me"], "adopted")];
+    expect(label("me", "uncle", fams)).toBe("adoptive father");
+    // Same distance either way: blood.
+    const both = [family("f1", "dad", "mom", ["me"]), linked("x", "dad", "aunt", ["me"], "step")];
+    expect(label("me", "dad", both)).toBe("father");
+  });
+});
+
+describe("couples", () => {
+  const label = (over: Partial<Family>) =>
+    describeRelationship("dad", "mom", byId, [family("x", "dad", "mom", [], over)]).label;
+
+  it("distinguishes married, divorced and never married", () => {
+    expect(label({})).toBe("wife");
+    expect(label({ divorced_date: "1990" })).toBe("ex-wife");
+    expect(label({ unmarried: true })).toBe("partner");
+  });
+
+  it("uses the current marriage after a remarriage", () => {
+    const fams = [
+      family("x", "dad", "mom", [], { divorced_date: "1990" }),
+      family("y", "dad", "mom"),
+    ];
+    expect(describeRelationship("dad", "mom", byId, fams).label).toBe("wife");
+  });
+
+  it("carries the standing through to in-laws", () => {
+    const via = (over: Partial<Family>) =>
+      describeRelationship("mom", "uncle", byId, [families[0], family("x", "dad", "mom", [], over)])
+        .label;
+    expect(via({})).toBe("brother-in-law");
+    expect(via({ divorced_date: "1990" })).toBe("former brother-in-law");
+    expect(via({ unmarried: true })).toBe("partner's brother");
+  });
+});
+
+describe("siblings with incomplete parents", () => {
+  const label = (fams: Family[], ppl: Individual[] = []) =>
+    describeRelationship("me", "sister", index([...people, ...ppl]), fams);
+
+  it("doesn't claim half when a parent is missing", () => {
+    const r = label([family("x", "dad", "mom", ["me"]), family("y", "dad", null, ["sister"])]);
+    expect(r.label).toBe("full or half sister");
+    expect(r.approximate).toBe(true);
+  });
+
+  it("treats an unknown placeholder as missing", () => {
+    const unknown = person("unknown", { is_unknown: true });
+    const fams = [family("x", "dad", "mom", ["me"]), family("y", "dad", "unknown", ["sister"])];
+    expect(label(fams, [unknown]).label).toBe("full or half sister");
+  });
+
+  it("is certain when both other parents are known and differ", () => {
+    const r = label([family("x", "dad", "mom", ["me"]), family("y", "dad", "aunt", ["sister"])]);
+    expect(r).toMatchObject({ label: "half-sister", approximate: false });
+  });
+});
+
 describe("relationshipPath", () => {
   it("returns just the person for identical endpoints", () => {
     expect(relationshipPath("me", "me", families)).toEqual(["me"]);
@@ -160,6 +259,14 @@ describe("relationshipPath", () => {
     expect(path[path.length - 1]).toBe("cousin");
     // The connecting ancestor is one of the shared grandparents.
     expect(path.some((id) => id === "grandpa" || id === "grandma")).toBe(true);
+  });
+
+  it("follows a lineage of thousands of generations", () => {
+    const n = 5000;
+    const line = Array.from({ length: n }, (_, i) => family(`f${i}`, `p${i}`, null, [`p${i + 1}`]));
+    const path = relationshipPath("p0", `p${n}`, line);
+    expect(path).toHaveLength(n + 1);
+    expect([path[0], path[n]]).toEqual(["p0", `p${n}`]);
   });
 
   it("returns an empty path when there is no common ancestor", () => {

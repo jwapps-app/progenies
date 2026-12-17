@@ -8,10 +8,11 @@
 # Required environment variables (set in Portainer's stack editor or a .env):
 #   SECRET_KEY         JWT signing key — generate with: openssl rand -hex 32
 #   POSTGRES_PASSWORD  database password for this instance
-# Strongly recommended on an internet-facing instance:
-#   BOOTSTRAP_TOKEN    when set, creating the FIRST user account requires this
-#                      value — otherwise whoever finds the URL first owns the
-#                      instance. Generate with: openssl rand -hex 16
+# Required to set up a NEW instance (one that already has an account ignores it):
+#   BOOTSTRAP_TOKEN    the setup page asks for this value before it creates the
+#                      FIRST account, the administrator. Without it no account
+#                      can be created. Generate with: openssl rand -hex 16
+# Strongly recommended:
 #   DATA_PATH          ABSOLUTE host folder for persistent data, e.g.
 #                      /volume1/docker/progenies. The default ./data is only
 #                      right when `docker compose` runs from a checkout: inside
@@ -30,6 +31,12 @@
 #                      container). Everything on this stack's network is
 #                      trusted, which includes the db-backup sidecar; to trust
 #                      only nginx, pin the network subnet and list it here.
+#   TRUSTED_PROXIES    addresses (or CIDR ranges, comma-separated) of the
+#                      machine cloudflared runs on, as the web container sees
+#                      it. nginx takes a visitor's address from
+#                      CF-Connecting-IP only when the request came from here.
+#                      Default: every private range. See the README first: a
+#                      wrong value makes all visitors share one rate limit.
 #   APP_NAME           backend/API display name (default Progenies). The web
 #                      bundle's name is baked into the image at build time and
 #                      is NOT affected by this variable.
@@ -176,6 +183,8 @@ services:
     depends_on:
       backend:
         condition: service_healthy
+    environment:
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
     ports:
       # Binds all interfaces by default (NAS/tunnel setups usually need that).
       # Set HTTP_BIND=127.0.0.1 when the tunnel/proxy runs on this host so the

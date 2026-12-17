@@ -11,6 +11,13 @@ import {
   setupChartViewport,
 } from "./chartCard";
 import type { CardSize, Palette } from "./chartCard";
+import {
+  cardLabel,
+  rememberChartFocus,
+  setupChartKeyboard,
+  type ChartControl,
+} from "./chartKeyboard";
+import { displayName } from "../../types";
 
 export type MagnifyMode = "loupe" | "bulge" | "off";
 
@@ -678,6 +685,7 @@ export default function DescendantPyramid({
     if (!svgEl) return;
 
     const svg = d3.select(svgEl);
+    rememberChartFocus(svgEl);
     svg.selectAll("*").remove();
     const P = readPalette(svgEl);
     paletteRef.current = P;
@@ -884,6 +892,7 @@ export default function DescendantPyramid({
     // Main-tree boxes only (used by the fisheye); graft boxes go in graftNodeEls.
     const nodeEls: { el: d3.Selection<SVGGElement, unknown, null, undefined>; x: number; y: number }[] = [];
     const graftNodeEls: { x: number; y: number; w: number; h: number }[] = [];
+    const controls: ChartControl[] = [];
     for (const box of block.boxes) {
       const clickable = !box.person.is_unknown;
       const [bx, by] = sw(box.x, box.y);
@@ -896,6 +905,14 @@ export default function DescendantPyramid({
           if (clickable) onSelect(box.person.id);
         });
       drawCard(gBox, box.person, P, box.tag);
+      controls.push({
+        el: gBox.node()!,
+        x: bx,
+        y: by,
+        label: cardLabel(box.person),
+        key: box.person.id,
+        activate: clickable ? () => onSelect(box.person.id) : undefined,
+      });
 
       // Record for the relationship-path highlight effect (rings are drawn in
       // applyHighlights, outside this rebuild).
@@ -927,6 +944,14 @@ export default function DescendantPyramid({
             onAddChild(box.person.id, coParent);
           });
         plus.append("title").text("Add a child to this couple");
+        controls.push({
+          el: plus.node()!,
+          x: bx,
+          y: by + cardSize(box.person).h / 2 + 14,
+          label: `Add a child of ${displayName(box.person)} and their partner`,
+          key: `${box.person.id}:child`,
+          activate: () => onAddChild(box.person.id, coParent),
+        });
         plus
           .append("circle")
           .attr("r", 9)
@@ -971,6 +996,14 @@ export default function DescendantPyramid({
             onToggleAncestry(box.person.id);
           });
         handle.append("title").text(isExpanded ? "Hide ancestry" : "Show ancestry");
+        controls.push({
+          el: handle.node()!,
+          x: bx + cardSize(box.person).w / 2 - 11,
+          y: by - cardSize(box.person).h / 2 - 11,
+          label: `${isExpanded ? "Hide" : "Show"} the ancestry of ${displayName(box.person)}`,
+          key: `${box.person.id}:ancestry`,
+          activate: () => onToggleAncestry(box.person.id),
+        });
         handle
           .append("circle")
           .attr("r", 8)
@@ -1080,6 +1113,17 @@ export default function DescendantPyramid({
             if (clickable) onSelect(b.person.id);
           });
         drawCard(gA, b.person, P, b.tag);
+        {
+          const [x, y] = sw(b.x + dx, b.y + dy);
+          controls.push({
+            el: gA.node()!,
+            x,
+            y,
+            label: cardLabel(b.person),
+            key: b.person.id,
+            activate: clickable ? () => onSelect(b.person.id) : undefined,
+          });
+        }
         const bs = cardSize(b.person);
         graftNodeEls.push({ x: b.x + dx, y: b.y + dy, w: bs.w, h: bs.h });
         placedGraft.push({ x: b.x + dx, y: b.y + dy });
@@ -1339,6 +1383,7 @@ export default function DescendantPyramid({
     };
     applyMagnifyRef.current = applyMagnify;
     applyMagnify(magnifyRef.current);
+    setupChartKeyboard(svgEl, vp.zoom, controls, root.id);
 
     return () => {
       vp.cleanup();
@@ -1376,7 +1421,6 @@ export default function DescendantPyramid({
   // groups — no re-layout, no O(n) DOM rebuild.
   useEffect(() => {
     applyHighlights();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [highlightIds]);
 
   return <svg ref={svgRef} className="h-full w-full" />;

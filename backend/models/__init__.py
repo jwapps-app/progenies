@@ -17,7 +17,7 @@ from sqlalchemy import (
     Text,
     func,
 )
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from database import Base
@@ -54,13 +54,14 @@ class User(Base):
 class RefreshSession(Base):
     """One row per live refresh token (i.e. per signed-in device/browser).
 
-    A refresh token is only honoured while its `jti` row exists. Each refresh
-    deletes the presented row and inserts a new one (rotation), so a token that
-    is presented AFTER it was rotated has no row — that is the signature of a
-    stolen-and-replayed cookie, and every session of the user is revoked in
-    response. Multiple devices are multiple rows: logging in on the iPad does
-    not sign out the desktop. Rows cascade away with the user; expired ones
-    are pruned opportunistically on login.
+    A refresh token is only honoured while its `jti` row exists and has not
+    been rotated. Each refresh stamps the presented row `rotated_at` and
+    inserts its successor. A token presented again AFTER that is either a
+    second browser tab that raced the first (within seconds — it is told to
+    retry with the new cookie) or a stolen-and-replayed cookie (any later), in
+    which case every session of the user is revoked. Multiple devices are
+    multiple rows: logging in on the iPad does not sign out the desktop. Rows
+    cascade away with the user; expired ones are pruned on login.
     """
 
     __tablename__ = "refresh_sessions"
@@ -70,6 +71,12 @@ class RefreshSession(Base):
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
     jti: Mapped[str] = mapped_column(Text, unique=True, nullable=False)
+    # Shared by every rotation of one login, so signing out ends the whole
+    # lineage even if another tab rotated the token a moment earlier. NULL on
+    # rows created before this column existed.
+    family_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), index=True)
+    # When this token was exchanged for its successor; NULL while it is live.
+    rotated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
@@ -148,6 +155,8 @@ class Individual(Base):
     # Surname acquired through marriage, when different from the birth surname.
     # Shown as the display surname while `surname` is preserved as "née …".
     married_name: Mapped[str | None] = mapped_column(Text)
+    # Generational / honorific suffix (Jr., Sr., III) — GEDCOM NSFX.
+    name_suffix: Mapped[str | None] = mapped_column(Text)
     # Familiar name, shown in quotes (e.g. Robert "Bob" Smith).
     nickname: Mapped[str | None] = mapped_column(Text)
     sex: Mapped[str | None] = mapped_column(String(1))  # M, F, U (unknown)
@@ -156,8 +165,8 @@ class Individual(Base):
     death_date: Mapped[str | None] = mapped_column(Text)
     death_place: Mapped[str | None] = mapped_column(Text)
     # Free-text age / lifespan for when exact birth & death dates are unknown
-    # (e.g. "930" for biblical lifespans, or "~72"). Display-only; not exported
-    # to GEDCOM 5.5 (no standard tag).
+    # (e.g. "930" for biblical lifespans, or "~72"). Display-only; GEDCOM 5.5
+    # has no standard tag for it, so it travels as a custom _AGE tag.
     age: Mapped[str | None] = mapped_column(Text)
     notes: Mapped[str | None] = mapped_column(Text)
     # Small profile thumbnail stored as a data: URL (resized client-side). Not
@@ -290,6 +299,51 @@ class GedcomFile(Base):
 
     __table_args__ = (
         CheckConstraint("direction IN ('import', 'export')", name="ck_gedcom_direction"),
+    )
+
+
+class ImportFingerprint(Base):
+    """SHA-256 of every file ever imported into a tree: the duplicate-import
+    guard. Separate from `gedcom_files`, whose rows are pruned to the newest
+    few — a guard that forgets old uploads lets them double the tree later."""
+
+    __tablename__ = "import_fingerprints"
+
+    tree_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("family_trees.id", ondelete="CASCADE"), primary_key=True
+    )
+    file_hash: Mapped[str] = mapped_column(Text, primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class DeletedRecord(Base):
+    """Everything a delete removed, so Undo can put the SAME rows back (same
+    ids, citations, notes, xrefs). Short-lived: see services/undo.py."""
+
+    __tablename__ = "deleted_records"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    tree_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("family_trees.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    payload: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+
+
+class RateCounter(Base):
+    """One fixed-window request counter (see services/rate_limit.py). Kept in
+    the database because the app runs several worker processes: counters held
+    in each process's memory let a client have every worker's allowance."""
+
+    __tablename__ = "rate_counters"
+
+    key: Mapped[str] = mapped_column(Text, primary_key=True)
+    hits: Mapped[int] = mapped_column(Integer, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, index=True
     )
 
 

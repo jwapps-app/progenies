@@ -3,13 +3,22 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, select, update
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from auth.deps import get_accessible_tree, get_editable_tree, require_in_tree
 from database import get_db
-from models import Child, Citation, Family, FamilyTree, Individual
-from schemas import IndividualCreate, IndividualOut, IndividualUpdate, MergeRequest
+from models import FamilyTree, Individual
+from schemas import (
+    DeletionOut,
+    IndividualCreate,
+    IndividualOut,
+    IndividualUpdate,
+    MergePreview,
+    MergeRequest,
+)
+from services import merge, undo
+from services.family_graph import lock_tree
 
 router = APIRouter(prefix="/api/trees/{tree_id}/individuals", tags=["individuals"])
 
@@ -17,6 +26,9 @@ router = APIRouter(prefix="/api/trees/{tree_id}/individuals", tags=["individuals
 # one or two requests, small enough that a single call can't be made to pull
 # every thumbnail in the database.
 PHOTO_BATCH_MAX = 2000
+# ...and on what that batch may add up to. Thumbnails are ~10 KB, so this only
+# bites on unusually large ones; the client then asks for half as many ids.
+PHOTO_BATCH_MAX_CHARS = 32 * 1024 * 1024
 
 
 class PhotoBatchRequest(BaseModel):
@@ -29,14 +41,21 @@ def photos_for(db: Session, tree: FamilyTree, ids: list[uuid.UUID]) -> dict[str,
     batch route (POST /api/trees/{tree_id}/photos, registered alongside the
     chart routes in routers/visualization.py since it serves the chart) and
     the public share-link route. SELECTs just id + photo so no other column
-    rides along."""
+    rides along. 413 when together they are too big to hold in memory."""
     if not ids:
         return {}
-    stmt = select(Individual.id, Individual.photo_url).where(
+    wanted = (
         Individual.tree_id == tree.id,
         Individual.id.in_(set(ids)),
         Individual.photo_url.is_not(None),
     )
+    total = db.scalar(select(func.sum(func.length(Individual.photo_url))).where(*wanted))
+    if (total or 0) > PHOTO_BATCH_MAX_CHARS:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail="Too many photos at once — ask for fewer people",
+        )
+    stmt = select(Individual.id, Individual.photo_url).where(*wanted)
     return {str(pid): photo for pid, photo in db.execute(stmt) if photo}
 
 
@@ -123,60 +142,40 @@ def update_individual(
     return indi
 
 
-@router.delete("/{individual_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/{individual_id}", response_model=DeletionOut)
 def delete_individual(
     individual_id: uuid.UUID,
     tree: FamilyTree = Depends(get_editable_tree),
     db: Session = Depends(get_db),
-) -> None:
-    indi = require_in_tree(db, tree, Individual, individual_id)
-    # Families this person is a partner in — after deletion the DB sets their
-    # husband/wife reference to NULL, which can leave a meaningless "ghost"
-    # family (one or zero partners and no children). Clean those up.
-    affected = list(
-        db.scalars(
-            select(Family).where(
-                Family.tree_id == tree.id,
-                (Family.husband_id == indi.id) | (Family.wife_id == indi.id),
-            )
-        )
-    )
-    db.delete(indi)
-    db.flush()  # applies ON DELETE SET NULL to the affected families
-    if affected:
-        # ONE query for every affected family: which are now ghosts (a partner
-        # slot NULLed and no children)? A per-family refresh + exists probe
-        # here was 2N round trips.
-        ghost_ids = set(
-            db.scalars(
-                select(Family.id).where(
-                    Family.id.in_([fam.id for fam in affected]),
-                    (Family.husband_id.is_(None)) | (Family.wife_id.is_(None)),
-                    ~select(Child.individual_id).where(Child.family_id == Family.id).exists(),
-                )
-            )
-        )
-        for fam in affected:
-            if fam.id in ghost_ids:
-                db.delete(fam)
+) -> DeletionOut:
+    lock_tree(db, tree)
+    undo_id = undo.delete_individual(db, tree, require_in_tree(db, tree, Individual, individual_id))
     db.commit()
+    return DeletionOut(undo_id=undo_id)
 
 
-_MERGE_FILL_FIELDS = (
-    "given_name",
-    "middle_name",
-    "surname",
-    "married_name",
-    "nickname",
-    "birth_date",
-    "birth_place",
-    "death_date",
-    "death_place",
-    "age",
-    "notes",
-    "photo_url",
-    "gedcom_xref",
-)
+def _merge_pair(
+    db: Session, tree: FamilyTree, survivor_id: uuid.UUID, duplicate_id: uuid.UUID
+) -> tuple[Individual, Individual]:
+    if survivor_id == duplicate_id:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Cannot merge a person into themselves"
+        )
+    return (
+        require_in_tree(db, tree, Individual, survivor_id),
+        require_in_tree(db, tree, Individual, duplicate_id),
+    )
+
+
+@router.get("/{individual_id}/merge-preview/{duplicate_id}", response_model=MergePreview)
+def preview_merge(
+    individual_id: uuid.UUID,
+    duplicate_id: uuid.UUID,
+    tree: FamilyTree = Depends(get_editable_tree),
+    db: Session = Depends(get_db),
+) -> MergePreview:
+    """What merging `duplicate_id` into this person would lose or combine."""
+    return merge.preview(db, tree, *_merge_pair(db, tree, individual_id, duplicate_id))
 
 
 @router.post("/{individual_id}/merge", status_code=status.HTTP_204_NO_CONTENT)
@@ -186,122 +185,9 @@ def merge_individual(
     tree: FamilyTree = Depends(get_editable_tree),
     db: Session = Depends(get_db),
 ) -> None:
-    """Merge the `duplicate_id` record into the survivor (`individual_id`):
-    re-point all family/child/citation references, fill the survivor's blank
-    fields from the duplicate, then delete the duplicate."""
-    survivor = require_in_tree(db, tree, Individual, individual_id)
-    dup = require_in_tree(db, tree, Individual, payload.duplicate_id)
-    if survivor.id == dup.id:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Cannot merge a person into themselves"
-        )
-
-    # Fill the survivor's empty fields from the duplicate.
-    for field in _MERGE_FILL_FIELDS:
-        if not getattr(survivor, field) and getattr(dup, field):
-            setattr(survivor, field, getattr(dup, field))
-    if survivor.sex in (None, "U") and dup.sex not in (None, "U"):
-        survivor.sex = dup.sex
-    if not dup.is_unknown:
-        survivor.is_unknown = False
-    db.flush()
-
-    # Re-point family partner slots from the duplicate to the survivor — one
-    # UPDATE per slot rather than loading every family and saving them back
-    # one row at a time.
-    for slot in (Family.husband_id, Family.wife_id):
-        db.execute(
-            update(Family)
-            .where(Family.tree_id == tree.id, slot == dup.id)
-            .values({slot.key: survivor.id})
-        )
-
-    # Re-point child links. A link in a family the survivor is ALREADY a child
-    # of would collide on the (family, individual) primary key, so those are
-    # dropped instead of moved: one UPDATE for the movable links, one DELETE
-    # for whatever remains (the collisions). The survivor's existing
-    # memberships come from ONE query up front.
-    survivor_child_fams = set(
-        db.scalars(select(Child.family_id).where(Child.individual_id == survivor.id))
-    )
-    db.execute(
-        update(Child)
-        .where(Child.individual_id == dup.id, Child.family_id.not_in(survivor_child_fams))
-        .values(individual_id=survivor.id)
-    )
-    db.execute(delete(Child).where(Child.individual_id == dup.id))
-
-    # Re-point citations in ONE statement (the per-row loop was an N+1 on a
-    # well-sourced person).
-    db.execute(
-        update(Citation).where(Citation.individual_id == dup.id).values(individual_id=survivor.id)
-    )
-    db.flush()
-
-    # Re-pointing can leave TWO family rows for the same couple (survivor and
-    # duplicate were each recorded as married to the same third person). Merge
-    # them: move child links across, fill missing marriage details, drop the
-    # extra — otherwise the couple exports with duplicate FAMS records and
-    # their children split across two family units.
-    survivor_fams = list(
-        db.scalars(
-            select(Family).where(
-                Family.tree_id == tree.id,
-                (Family.husband_id == survivor.id) | (Family.wife_id == survivor.id),
-            )
-        )
-    )
-    # All child links of the survivor's families in ONE query, keyed by
-    # (family, individual) — a per-child db.get probe was an N+1.
-    children_by_family: dict[uuid.UUID, dict[uuid.UUID, Child]] = {
-        fam.id: {} for fam in survivor_fams
-    }
-    for ch in db.scalars(select(Child).where(Child.family_id.in_(list(children_by_family)))):
-        children_by_family[ch.family_id][ch.individual_id] = ch
-
-    kept_by_pair: dict[tuple, Family] = {}
-    for fam in survivor_fams:
-        pair = (fam.husband_id, fam.wife_id)
-        keep = kept_by_pair.get(pair)
-        if keep is None:
-            kept_by_pair[pair] = fam
-            continue
-        for ch in list(children_by_family[fam.id].values()):
-            if ch.individual_id not in children_by_family[keep.id]:
-                moved = Child(
-                    family_id=keep.id,
-                    individual_id=ch.individual_id,
-                    birth_order=ch.birth_order,
-                    relation=ch.relation,
-                )
-                db.add(moved)
-                children_by_family[keep.id][ch.individual_id] = moved
-            db.delete(ch)
-        for field in ("married_date", "married_place", "divorced_date", "notes", "marriage_order", "gedcom_xref"):
-            if not getattr(keep, field) and getattr(fam, field):
-                setattr(keep, field, getattr(fam, field))
-        db.flush()
-        db.delete(fam)
-    db.flush()
-
-    # The merge can create a self-marriage (survivor married the duplicate).
-    # A childless one is just dropped; one WITH children becomes a single-parent
-    # family instead — deleting it would cascade the child links away and
-    # silently orphan the couple's kids from this parent.
-    for fam in list(
-        db.scalars(
-            select(Family).where(
-                Family.tree_id == tree.id,
-                Family.husband_id == survivor.id,
-                Family.wife_id == survivor.id,
-            )
-        )
-    ):
-        has_children = db.scalar(select(Child.individual_id).where(Child.family_id == fam.id))
-        if has_children is not None:
-            fam.wife_id = None
-        else:
-            db.delete(fam)
-
-    db.delete(dup)
+    """Merge the `duplicate_id` record into this person: re-point its families,
+    parents and citations, fill blank fields from it, then delete it."""
+    lock_tree(db, tree)
+    pair = _merge_pair(db, tree, individual_id, payload.duplicate_id)
+    merge.merge(db, tree, *pair, payload.combine)
     db.commit()

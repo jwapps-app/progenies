@@ -45,9 +45,15 @@ class Settings(BaseSettings):
     # FIRST account (the administrator) — but on a freshly deployed, publicly
     # reachable server that first registration is a race anyone can win. When
     # this is set, /auth/register additionally requires the caller to present
-    # the same value; when empty (default), first registration stays open and
-    # startup logs a warning if no account exists yet.
+    # the same value. When empty, first registration is REFUSED unless
+    # ALLOW_OPEN_BOOTSTRAP says otherwise (below).
     BOOTSTRAP_TOKEN: str = ""
+
+    # Let anyone who can reach the server create the first (administrator)
+    # account without a token. SECURE BY DEFAULT: off. Dev (docker-compose.yml)
+    # opts in. Irrelevant once an account exists, so turning this off never
+    # affects a server that is already set up.
+    ALLOW_OPEN_BOOTSTRAP: bool = False
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

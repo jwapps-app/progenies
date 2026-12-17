@@ -5,7 +5,10 @@ import type { Citation, Source } from "../../types";
 /**
  * "Sources" block for the person detail panel: lists the person's source
  * citations, with add/remove for editors. Self-contained — fetches its own
- * data keyed on the person and reload counter.
+ * data, again whenever the reload counter moves.
+ *
+ * Mount it with a `key` of the tree and person: everything here (the list, a
+ * half-typed citation) belongs to one person and must not carry over.
  */
 export default function SourcesSection({
   treeId,
@@ -20,7 +23,10 @@ export default function SourcesSection({
   reloadKey: number;
   onError: (message: string) => void;
 }) {
-  const [citations, setCitations] = useState<Citation[]>([]);
+  // null until loaded: "none" and "not known yet" must not look the same.
+  const [citations, setCitations] = useState<Citation[] | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const [sources, setSources] = useState<Source[]>([]);
   const [adding, setAdding] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -31,18 +37,19 @@ export default function SourcesSection({
 
   useEffect(() => {
     let cancelled = false;
+    setFailed(false);
     api
       .listCitations(treeId, personId)
       .then((c) => !cancelled && setCitations(c))
-      .catch(
-        (err) =>
-          !cancelled && onError(err instanceof Error ? err.message : "Failed to load citations")
-      );
+      .catch(() => {
+        if (cancelled) return;
+        setCitations(null);
+        setFailed(true);
+      });
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [treeId, personId, reloadKey]);
+  }, [treeId, personId, reloadKey, attempt]);
 
   // Sources are only needed once the add form opens.
   useEffect(() => {
@@ -63,19 +70,14 @@ export default function SourcesSection({
 
   async function handleAdd(e: FormEvent) {
     e.preventDefault();
+    if (pick === "new" && !newTitle.trim()) return;
     setBusy(true);
     try {
-      let sourceId = pick;
-      if (pick === "new") {
-        if (!newTitle.trim()) return;
-        const src = await api.createSource(treeId, { title: newTitle.trim() });
-        sourceId = src.id;
-      }
       const cit = await api.createCitation(treeId, personId, {
-        source_id: sourceId,
+        ...(pick === "new" ? { new_source: { title: newTitle.trim() } } : { source_id: pick }),
         page: page.trim() || null,
       });
-      setCitations((c) => [...c, cit]);
+      setCitations((c) => [...(c ?? []), cit]);
       setAdding(false);
       setNewTitle("");
       setPage("");
@@ -90,13 +92,13 @@ export default function SourcesSection({
   async function handleRemove(cit: Citation) {
     try {
       await api.deleteCitation(treeId, cit.id);
-      setCitations((c) => c.filter((x) => x.id !== cit.id));
+      setCitations((c) => c?.filter((x) => x.id !== cit.id) ?? null);
     } catch (err) {
       onError(err instanceof Error ? err.message : "Failed to remove citation");
     }
   }
 
-  if (!canEdit && citations.length === 0) return null;
+  if (!canEdit && citations?.length === 0) return null;
 
   const inputClass =
     "w-full rounded border border-gray-300 px-2 py-1 text-xs focus:border-brand focus:outline-none dark:border-slate-600 dark:bg-slate-700 dark:text-slate-100";
@@ -105,7 +107,7 @@ export default function SourcesSection({
     <div className="mb-4 border-t border-gray-100 pt-3 dark:border-slate-700">
       <p className="mb-1 flex items-center justify-between text-xs font-medium text-gray-500 dark:text-slate-400">
         Sources
-        {canEdit && !adding && (
+        {canEdit && citations && !adding && (
           <button
             onClick={() => setAdding(true)}
             className="font-medium text-brand hover:underline dark:text-brand-soft"
@@ -114,11 +116,22 @@ export default function SourcesSection({
           </button>
         )}
       </p>
-      {citations.length === 0 && !adding && (
+      {failed && (
+        <p className="text-xs text-red-600 dark:text-red-400">
+          Couldn't load this person's sources.{" "}
+          <button onClick={() => setAttempt((n) => n + 1)} className="font-medium underline">
+            Try again
+          </button>
+        </p>
+      )}
+      {!citations && !failed && (
+        <p className="text-xs italic text-gray-400 dark:text-slate-500">Loading…</p>
+      )}
+      {citations?.length === 0 && !adding && (
         <p className="text-xs italic text-gray-400 dark:text-slate-500">No sources cited.</p>
       )}
       <ul className="space-y-1 text-sm">
-        {citations.map((cit) => (
+        {citations?.map((cit) => (
           <li key={cit.id} className="flex items-start gap-1.5">
             <span className="min-w-0 flex-1 text-gray-700 dark:text-slate-200">
               {cit.source_title || "(untitled source)"}
@@ -138,7 +151,7 @@ export default function SourcesSection({
           </li>
         ))}
       </ul>
-      {adding && (
+      {adding && citations && (
         <form onSubmit={handleAdd} className="mt-2 space-y-1.5">
           <select value={pick} onChange={(e) => setPick(e.target.value)} className={inputClass}>
             <option value="new">New source…</option>

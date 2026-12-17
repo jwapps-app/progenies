@@ -8,7 +8,6 @@ GEDCOM structure injection, input size caps, and the startup key guard.
 """
 import io
 import re
-import time
 import uuid
 
 import pytest
@@ -26,15 +25,6 @@ SMALL_GED = """0 HEAD
 1 NAME {name} /Test/
 0 TRLR
 """
-
-
-@pytest.fixture(autouse=True)
-def _reset_login_throttle():
-    """The throttle is module state shared by every test in the session: a
-    test that deliberately trips it must not leave the next one locked out."""
-    auth_router._FAILED_LOGINS.clear()
-    yield
-    auth_router._FAILED_LOGINS.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -76,6 +66,13 @@ def _mk_family(client, headers, tree: str, **fields):
     return client.post(f"/api/trees/{tree}/families", headers=headers, json=fields)
 
 
+def _put_children(client, headers, url: str, children: list[dict], **fields):
+    """Replace a family's children, based on the list as it is right now."""
+    seen = client.get(url, headers=headers).json()["children"]
+    body = {"children": children, "expected": {"children": seen}, **fields}
+    return client.put(url, headers=headers, json=body)
+
+
 def _upload(client, headers, tree: str, text: str, name: str = "sample.ged"):
     return client.post(
         f"/api/trees/{tree}/import",
@@ -101,6 +98,16 @@ def _refresh_cookie(client) -> str | None:
 def _set_refresh_cookie(client, value: str) -> None:
     client.cookies.delete("refresh_token")
     client.cookies.set("refresh_token", value, domain=_COOKIE_DOMAIN, path="/auth")
+
+
+def _age_rotations() -> None:
+    """Pretend every spent refresh token was spent a minute ago."""
+    from database import SessionLocal
+    from sqlalchemy import text
+
+    with SessionLocal() as db:
+        db.execute(text("UPDATE refresh_sessions SET rotated_at = rotated_at - interval '1 minute'"))
+        db.commit()
 
 
 def _archive_count(tree: str) -> int:
@@ -284,22 +291,20 @@ def test_login_throttle_caps_are_separate_per_key_kind():
     """Unit-level: each key kind has its own cap, so a botnet spread over
     many IPs can't reach the per-pair cap and a per-user lockout takes far
     more than one attacker's worth of failures."""
-    now = time.monotonic()
-    auth_router._FAILED_LOGINS["pair:abc:1.2.3.4"] = [now] * 10
-    auth_router._FAILED_LOGINS["ip:1.2.3.4"] = [now] * 19
-    auth_router._FAILED_LOGINS["user:abc"] = [now] * 99
-    assert auth_router._throttled("pair:abc:1.2.3.4") is True
-    assert auth_router._throttled("ip:1.2.3.4") is False
-    assert auth_router._throttled("user:abc") is False
-    auth_router._FAILED_LOGINS["user:abc"].append(now)
-    assert auth_router._throttled("user:abc") is True
-    # Stale entries are dropped by the time-based sweep, and checking a key
-    # never inserts it.
-    auth_router._FAILED_LOGINS["ip:old"] = [now - auth_router._THROTTLE_WINDOW - 1]
-    auth_router._sweep_failed_logins(now)
-    assert "ip:old" not in auth_router._FAILED_LOGINS
-    assert auth_router._throttled("ip:never-seen") is False
-    assert "ip:never-seen" not in auth_router._FAILED_LOGINS
+    assert auth_router._over_cap({"pair:abc:1.2.3.4": 10}, slack=1) is True
+    assert auth_router._over_cap({"pair:abc:1.2.3.4": 9, "ip:1.2.3.4": 19, "user:abc": 99}, slack=1) is False
+    assert auth_router._over_cap({"user:abc": 100}, slack=1) is True
+
+
+def test_successful_login_does_not_restore_an_addresss_allowance(client, admin):
+    """Someone with one valid account must not be able to keep guessing at
+    others by logging in to it between tries."""
+    _mk_user(client, admin, "sec_insider")
+    for i in range(19):
+        assert _login(client, f"sec_guess{i}", "x").status_code == 401
+    assert _login(client, "sec_insider").status_code == 200
+    assert _login(client, "sec_guess_last", "x").status_code == 401
+    assert _login(client, "sec_insider").status_code == 429
 
 
 def test_login_rejects_oversized_credentials(client, admin):
@@ -309,7 +314,11 @@ def test_login_rejects_oversized_credentials(client, admin):
     assert r.status_code == 422
     assert _login(client, "", PASSWORD).status_code == 422
     # None of those counted as a failure against anyone.
-    assert auth_router._FAILED_LOGINS == {}
+    from database import SessionLocal
+    from models import RateCounter
+
+    with SessionLocal() as db:
+        assert db.query(RateCounter).count() == 0
 
 
 # ---------------------------------------------------------------------------
@@ -333,8 +342,10 @@ def test_refresh_rotation_detects_reuse(client, admin):
     live_access = r.json()["access_token"]
     assert client.get("/auth/me", headers=_bearer(live_access)).status_code == 200
 
-    # Replaying the FIRST cookie (already rotated away) is reuse: it must fail,
-    # AND take the current session down with it.
+    # Replaying the FIRST cookie (already rotated away) is reuse once the
+    # moment for a second tab to collide has passed: it must fail, AND take the
+    # current session down with it.
+    _age_rotations()
     _set_refresh_cookie(client, first)
     assert client.post("/auth/refresh").status_code == 401
     _set_refresh_cookie(client, third)
@@ -471,9 +482,9 @@ def test_family_update_rejects_parent_who_is_a_child(client, admin):
     assert client.put(url, headers=admin, json={"husband_id": kid}).status_code == 422
     assert client.put(url, headers=admin, json={"wife_id": kid}).status_code == 422
     # Adding a parent to the children list.
-    assert client.put(url, headers=admin, json={"children": [{"individual_id": dad}]}).status_code == 422
+    assert _put_children(client, admin, url, [{"individual_id": dad}]).status_code == 422
     # Both at once.
-    r = client.put(url, headers=admin, json={"husband_id": mom, "children": [{"individual_id": mom}]})
+    r = _put_children(client, admin, url, [{"individual_id": mom}], husband_id=mom)
     assert r.status_code == 422
     # The family is untouched.
     body = client.get(url, headers=admin).json()
@@ -502,7 +513,7 @@ def test_family_rejects_duplicate_child_ids(client, admin):
     assert _mk_family(client, admin, tree, husband_id=dad, children=twice).status_code == 422
     r = _mk_family(client, admin, tree, husband_id=dad)
     assert r.status_code == 201, r.text
-    r = client.put(f"/api/trees/{tree}/families/{r.json()['id']}", headers=admin, json={"children": twice})
+    r = _put_children(client, admin, f"/api/trees/{tree}/families/{r.json()['id']}", twice)
     assert r.status_code == 422
 
 
@@ -523,11 +534,11 @@ def test_family_rejects_ancestry_cycle(client, admin):
     r = _mk_family(client, admin, tree, husband_id=c)
     assert r.status_code == 201, r.text
     fam = r.json()["id"]
-    r = client.put(f"/api/trees/{tree}/families/{fam}", headers=admin, json={"children": [{"individual_id": a}]})
+    r = _put_children(client, admin, f"/api/trees/{tree}/families/{fam}", [{"individual_id": a}])
     assert r.status_code == 422
     # And by swapping a parent in under existing children: (C, children=[D]) then husband -> D's descendant.
     d = _mk_person(client, admin, tree, given_name="D")
-    r = client.put(f"/api/trees/{tree}/families/{fam}", headers=admin, json={"children": [{"individual_id": d}]})
+    r = _put_children(client, admin, f"/api/trees/{tree}/families/{fam}", [{"individual_id": d}])
     assert r.status_code == 200, r.text
     assert _mk_family(client, admin, tree, husband_id=d, children=[{"individual_id": a}]).status_code == 422
     # Legitimate unrelated additions still work.
@@ -614,7 +625,7 @@ def test_export_ignores_malformed_stored_xrefs():
         def __init__(self, rid, xref):
             self.id, self.gedcom_xref = rid, xref
 
-    mapping = _assign_xrefs([_Rec(1, "@I1@ INDI\n1 NAME X"), _Rec(2, "@I7@"), _Rec(3, "@I7@")], "I")
+    (mapping,) = _assign_xrefs(([_Rec(1, "@I1@ INDI\n1 NAME X"), _Rec(2, "@I7@"), _Rec(3, "@I7@")], "I"))
     assert mapping[2] == "@I7@"
     assert re.fullmatch(r"@I\d+@", mapping[1]) and mapping[1] != "@I7@"
     assert re.fullmatch(r"@I\d+@", mapping[3]) and mapping[3] not in (mapping[1], "@I7@")

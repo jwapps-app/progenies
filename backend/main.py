@@ -3,10 +3,11 @@ import logging
 import time
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy import func, select, text
-from sqlalchemy.exc import OperationalError, ProgrammingError
+from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
 
 from auth.router import router as auth_router
 from config import settings
@@ -16,7 +17,9 @@ from routers.families import router as families_router
 from routers.gedcom import router as gedcom_router
 from routers.users import router as users_router
 from routers.individuals import router as individuals_router
+from routers.relatives import router as relatives_router
 from routers.trees import router as trees_router
+from routers.undo import router as undo_router
 from routers.visualization import router as visualization_router
 from routers.public import router as public_router
 from routers.sources import router as sources_router
@@ -58,6 +61,19 @@ _LIGHTWEIGHT_MIGRATIONS = (
     "CREATE UNIQUE INDEX IF NOT EXISTS ix_family_trees_share_token ON family_trees (share_token)",
     # Refresh-token revocation (bumped on password reset).
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 0",
+    # Session lineage and rotation time (see models.RefreshSession).
+    "ALTER TABLE refresh_sessions ADD COLUMN IF NOT EXISTS family_id UUID",
+    "ALTER TABLE refresh_sessions ADD COLUMN IF NOT EXISTS rotated_at TIMESTAMPTZ",
+    "CREATE INDEX IF NOT EXISTS ix_refresh_sessions_family_id ON refresh_sessions (family_id)",
+    "ALTER TABLE individuals ADD COLUMN IF NOT EXISTS name_suffix TEXT",
+    # The duplicate-import guard used to read the (pruned) file archive; carry
+    # what that still remembers into the permanent ledger.
+    """INSERT INTO import_fingerprints (tree_id, file_hash)
+       SELECT DISTINCT tree_id, file_hash FROM gedcom_files
+       WHERE direction = 'import' AND file_hash IS NOT NULL
+       ON CONFLICT DO NOTHING""",
+    # Undo data nobody came back for (see services/undo.py).
+    "DELETE FROM deleted_records WHERE created_at < now() - interval '1 day'",
     # Citation lookups (merge re-pointing, cascade deletes) filter by these FKs.
     "CREATE INDEX IF NOT EXISTS ix_citations_individual_id ON citations (individual_id)",
     "CREATE INDEX IF NOT EXISTS ix_citations_source_id ON citations (source_id)",
@@ -123,19 +139,24 @@ def _apply_schema() -> None:
             conn.commit()
 
 
-def _warn_if_bootstrap_open() -> None:
-    """A server with no account yet accepts its first registration from anyone
-    who can reach it — that first account is the administrator. Say so loudly
-    unless BOOTSTRAP_TOKEN gates that path."""
+def _warn_if_not_set_up() -> None:
+    """The first registration creates the administrator. Without a
+    BOOTSTRAP_TOKEN it is either refused or open to anyone who can reach the
+    server; both deserve a line in the log while no account exists."""
     if settings.BOOTSTRAP_TOKEN:
         return
     with engine.connect() as conn:
         users = conn.scalar(select(func.count(User.id)))
-    if users == 0:
+    if users == 0 and settings.ALLOW_OPEN_BOOTSTRAP:
         _log.warning(
-            "No user accounts exist and BOOTSTRAP_TOKEN is not set: the first "
-            "registration is open to anyone who can reach this server and will "
-            "become the administrator. Set BOOTSTRAP_TOKEN to gate it."
+            "No user accounts exist and ALLOW_OPEN_BOOTSTRAP is on: anyone who "
+            "can reach this server can register first and become the administrator."
+        )
+    elif users == 0:
+        _log.warning(
+            "No user accounts exist and BOOTSTRAP_TOKEN is not set, so the "
+            "administrator account cannot be created yet. Set BOOTSTRAP_TOKEN "
+            "(openssl rand -hex 16), restart, and enter it on the setup page."
         )
 
 
@@ -160,7 +181,7 @@ def _startup() -> None:
     else:
         if last_error is not None:
             raise last_error
-    _warn_if_bootstrap_open()
+    _warn_if_not_set_up()
 
 
 @asynccontextmanager
@@ -195,6 +216,31 @@ app.add_middleware(
 )
 
 
+# Two editors colliding is an ordinary event, not a server fault: say so in
+# words the UI can show, instead of a bare 500.
+_LOCK_CONFLICTS = {"55P03", "40P01"}  # lock_not_available, deadlock_detected
+
+
+@app.exception_handler(OperationalError)
+def _busy(_request: Request, exc: OperationalError) -> JSONResponse:
+    if getattr(exc.orig, "pgcode", None) not in _LOCK_CONFLICTS:
+        raise exc
+    # 503, not 409: nothing is wrong with the request, so repeating it can work.
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "Someone else is changing this right now — try again in a moment"},
+    )
+
+
+@app.exception_handler(IntegrityError)
+def _conflict(_request: Request, exc: IntegrityError) -> JSONResponse:
+    _log.warning("Integrity conflict: %s", type(exc.orig).__name__)
+    return JSONResponse(
+        status_code=409,
+        content={"detail": "This was changed by someone else — reload and try again"},
+    )
+
+
 @app.get("/health", tags=["health"])
 def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -203,7 +249,9 @@ def health() -> dict[str, str]:
 app.include_router(auth_router)
 app.include_router(trees_router)
 app.include_router(individuals_router)
+app.include_router(relatives_router)
 app.include_router(families_router)
+app.include_router(undo_router)
 app.include_router(gedcom_router)
 app.include_router(visualization_router)
 app.include_router(duplicates_router)

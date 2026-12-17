@@ -107,7 +107,12 @@ def create_citation(
     db: Session = Depends(get_db),
 ) -> CitationOut:
     indi = require_in_tree(db, tree, Individual, individual_id)
-    src = require_in_tree(db, tree, Source, payload.source_id)
+    if payload.new_source is not None:
+        src = Source(tree_id=tree.id, **payload.new_source.model_dump())
+        db.add(src)
+        db.flush()
+    else:
+        src = require_in_tree(db, tree, Source, payload.source_id)
     cit = Citation(
         source_id=src.id, individual_id=indi.id, page=payload.page, notes=payload.notes
     )

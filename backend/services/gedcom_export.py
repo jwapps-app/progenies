@@ -9,11 +9,13 @@ record gets a fresh id, so the output never contains duplicate record ids.
 App data without a standard GEDCOM 5.5 tag rides on custom tags (leading
 underscore, preserved by any spec-compliant reader):
   _UNKNOWN Y   on INDI — unknown-spouse placeholder
+  _AGE text    on INDI — free-text age / lifespan
   _ORDER n     on FAM  — marriage order (1st/2nd/3rd spouse)
   _GAP Y       on FAM  — unknown-depth descendant link
   _UNMAR Y     on FAM  — co-parents who are not married
 Child relations use the standard PEDI tag under the child's FAMC link, and
-source citations are emitted as SOUR links under each INDI.
+source citations are emitted as SOUR links under each INDI. Photos are the one
+thing NOT exported: GEDCOM 5.5 has no portable way to carry them.
 """
 from __future__ import annotations
 
@@ -22,7 +24,7 @@ import re
 import uuid
 
 from sqlalchemy import delete, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from config import settings
 from models import Child, Citation, Family, FamilyTree, GedcomFile, Individual, Source
@@ -56,53 +58,59 @@ def _clean(value: str) -> str:
     return _CONTROL_CHARS.sub("", _LINE_BREAKS.sub("\n", value))
 
 
-def _line(level: int, tag: str, value: str | None = None, escape: bool = False) -> str:
+def _line(level: int, tag: str, value: str | None = None) -> str:
+    """One field, as as many physical lines as it needs. For TEXT only: record
+    pointers (`1 HUSB @I1@`) are written directly, since this escapes "@"."""
     if value is None or value == "":
         return f"{level} {tag}"
     out_lines: list[str] = []
     for i, seg in enumerate(_clean(str(value)).split("\n")):
-        if escape and seg.startswith("@"):
-            # Spec: a literal @ at the start of a value is doubled so readers
-            # don't mistake it for a pointer. The parser folds @@ back to @.
-            seg = "@" + seg
         # CONC-split long segments so no physical line exceeds the 255 limit.
-        head, rest = seg[:_MAX_SEGMENT], seg[_MAX_SEGMENT:]
-        if i == 0:
-            out_lines.append(f"{level} {tag} {head}" if head else f"{level} {tag}")
-        else:
-            out_lines.append(f"{level + 1} CONT {head}" if head else f"{level + 1} CONT")
-        while rest:
-            chunk, rest = rest[:_MAX_SEGMENT], rest[_MAX_SEGMENT:]
-            out_lines.append(f"{level + 1} CONC {chunk}")
+        for start in range(0, max(len(seg), 1), _MAX_SEGMENT):
+            chunk = seg[start : start + _MAX_SEGMENT]
+            # Spec: a literal @ at the start of a value is doubled so readers
+            # don't mistake it for a pointer. The parser folds it back on EVERY
+            # line, continuations included, so every line has to double it. A
+            # DATE may really begin with a calendar escape (@#DJULIAN@ ...).
+            if chunk.startswith("@") and not (tag == "DATE" and chunk.startswith("@#")):
+                chunk = "@" + chunk
+            if start:
+                prefix = f"{level + 1} CONC"
+            else:
+                prefix = f"{level + 1} CONT" if i else f"{level} {tag}"
+            out_lines.append(f"{prefix} {chunk}" if chunk else prefix)
     return "\n".join(out_lines)
 
 
-def _assign_xrefs(items: list, prefix: str) -> dict:
-    """Map each record id -> an xref, reusing stored ones, generating the rest.
+def _assign_xrefs(*groups: tuple[list, str]) -> list[dict]:
+    """For each (items, prefix) group, map record id -> an xref, reusing stored
+    ones and generating the rest.
 
-    A stored xref is honoured only when well-formed (see _SAFE_XREF) and only
-    for its FIRST holder — duplicates (from legacy double imports) get
-    generated ids, keeping the output unambiguous.
+    Xrefs share ONE namespace across record types, so every stored one is
+    claimed before any is generated. A stored xref is honoured only when
+    well-formed (see _SAFE_XREF) and only for its FIRST holder — duplicates
+    (from legacy double imports) get generated ids.
     """
-    mapping: dict = {}
     used: set[str] = set()
-    pending = []
-    for item in items:
-        xref = item.gedcom_xref
-        if xref and _SAFE_XREF.match(xref) and xref not in used:
-            mapping[item.id] = xref
-            used.add(xref)
-        else:
-            pending.append(item)
-    counter = 1
-    for item in pending:
-        while f"@{prefix}{counter}@" in used:
-            counter += 1
-        xref = f"@{prefix}{counter}@"
-        used.add(xref)
-        mapping[item.id] = xref
-        counter += 1
-    return mapping
+    mappings: list[dict] = []
+    for items, _ in groups:
+        mapping: dict = {}
+        for item in items:
+            xref = item.gedcom_xref
+            if xref and _SAFE_XREF.match(xref) and xref not in used:
+                mapping[item.id] = xref
+                used.add(xref)
+        mappings.append(mapping)
+    for (items, prefix), mapping in zip(groups, mappings):
+        counter = 1
+        for item in items:
+            if item.id in mapping:
+                continue
+            while f"@{prefix}{counter}@" in used:
+                counter += 1
+            mapping[item.id] = f"@{prefix}{counter}@"
+            used.add(mapping[item.id])
+    return mappings
 
 
 def prune_gedcom_archive(db: Session, tree_id: uuid.UUID, direction: str, keep: int = ARCHIVE_KEEP) -> None:
@@ -121,7 +129,12 @@ def prune_gedcom_archive(db: Session, tree_id: uuid.UUID, direction: str, keep: 
 
 def export_gedcom(db: Session, tree: FamilyTree, archive: bool = True) -> str:
     individuals = list(
-        db.scalars(select(Individual).where(Individual.tree_id == tree.id).order_by(Individual.created_at))
+        db.scalars(
+            select(Individual)
+            .where(Individual.tree_id == tree.id)
+            .order_by(Individual.created_at, Individual.id)
+            .options(defer(Individual.photo_url))
+        )
     )
     # Deterministic family order, marriage_order first: FAMS order is how other
     # software infers 1st/2nd marriage, and a stable order keeps repeated
@@ -135,9 +148,7 @@ def export_gedcom(db: Session, tree: FamilyTree, archive: bool = True) -> str:
     )
     sources = list(db.scalars(select(Source).where(Source.tree_id == tree.id).order_by(Source.id)))
 
-    indi_xref = _assign_xrefs(individuals, "I")
-    fam_xref = _assign_xrefs(families, "F")
-    sour_xref = _assign_xrefs(sources, "S")
+    indi_xref, fam_xref, sour_xref = _assign_xrefs((individuals, "I"), (families, "F"), (sources, "S"))
 
     # Precompute which families each individual belongs to (FAMS spouse / FAMC
     # child — the child side carries its relation for the PEDI tag).
@@ -155,7 +166,7 @@ def export_gedcom(db: Session, tree: FamilyTree, archive: bool = True) -> str:
         for kid in db.scalars(
             select(Child)
             .where(Child.family_id.in_(list(children_by_family)))
-            .order_by(Child.family_id, Child.birth_order)
+            .order_by(Child.family_id, Child.birth_order, Child.individual_id)
         ):
             children_by_family[kid.family_id].append(kid)
             if kid.individual_id in child_in:
@@ -165,7 +176,9 @@ def export_gedcom(db: Session, tree: FamilyTree, archive: bool = True) -> str:
     citations_by_indi: dict = {}
     if individuals:
         for cit in db.scalars(
-            select(Citation).where(Citation.individual_id.in_(list(indi_xref)))
+            select(Citation)
+            .where(Citation.individual_id.in_(list(indi_xref)))
+            .order_by(Citation.id)
         ):
             citations_by_indi.setdefault(cit.individual_id, []).append(cit)
 
@@ -190,8 +203,10 @@ def export_gedcom(db: Session, tree: FamilyTree, archive: bool = True) -> str:
         lines.append(f"0 {xref} INDI")
         # GEDCOM given portion = given + middle name(s); surname in slashes.
         given_part = " ".join(p for p in [indi.given_name, indi.middle_name] if p).strip()
-        name = f"{given_part} /{indi.surname}/".strip() if indi.surname else given_part
+        name = f"{given_part} /{indi.surname}/ {indi.name_suffix or ''}".strip() if indi.surname else given_part
         lines.append(_line(1, "NAME", name or None))
+        if indi.name_suffix:
+            lines.append(_line(2, "NSFX", indi.name_suffix))
         if indi.nickname:
             lines.append(_line(2, "NICK", indi.nickname))
         # Married name: a second NAME record tagged TYPE married (GEDCOM 5.5.1),
@@ -215,22 +230,24 @@ def export_gedcom(db: Session, tree: FamilyTree, archive: bool = True) -> str:
             if indi.death_place:
                 lines.append(_line(2, "PLAC", indi.death_place))
         for fx in spouse_in.get(indi.id, []):
-            lines.append(_line(1, "FAMS", fx))
+            lines.append(f"1 FAMS {fx}")
         for fx, relation in child_in.get(indi.id, []):
-            lines.append(_line(1, "FAMC", fx))
+            lines.append(f"1 FAMC {fx}")
             if relation and relation != "biological":
                 lines.append(_line(2, "PEDI", relation))
         for cit in citations_by_indi.get(indi.id, []):
             sx = sour_xref.get(cit.source_id)
             if sx is None:
                 continue
-            lines.append(_line(1, "SOUR", sx))
+            lines.append(f"1 SOUR {sx}")
             if cit.page:
                 lines.append(_line(2, "PAGE", cit.page))
             if cit.notes:
-                lines.append(_line(2, "NOTE", cit.notes, escape=True))
+                lines.append(_line(2, "NOTE", cit.notes))
         if indi.notes:
-            lines.append(_line(1, "NOTE", indi.notes, escape=True))
+            lines.append(_line(1, "NOTE", indi.notes))
+        if indi.age:
+            lines.append(_line(1, "_AGE", indi.age))
         if indi.is_unknown:
             lines.append(_line(1, "_UNKNOWN", "Y"))
 
@@ -239,12 +256,12 @@ def export_gedcom(db: Session, tree: FamilyTree, archive: bool = True) -> str:
         xref = fam_xref[fam.id]
         lines.append(f"0 {xref} FAM")
         if fam.husband_id and fam.husband_id in indi_xref:
-            lines.append(_line(1, "HUSB", indi_xref[fam.husband_id]))
+            lines.append(f"1 HUSB {indi_xref[fam.husband_id]}")
         if fam.wife_id and fam.wife_id in indi_xref:
-            lines.append(_line(1, "WIFE", indi_xref[fam.wife_id]))
+            lines.append(f"1 WIFE {indi_xref[fam.wife_id]}")
         for kid in children_by_family.get(fam.id, []):
             if kid.individual_id in indi_xref:
-                lines.append(_line(1, "CHIL", indi_xref[kid.individual_id]))
+                lines.append(f"1 CHIL {indi_xref[kid.individual_id]}")
         if fam.married_date or fam.married_place:
             lines.append("1 MARR")
             if fam.married_date:
@@ -255,7 +272,7 @@ def export_gedcom(db: Session, tree: FamilyTree, archive: bool = True) -> str:
             lines.append("1 DIV")
             lines.append(_line(2, "DATE", fam.divorced_date))
         if fam.notes:
-            lines.append(_line(1, "NOTE", fam.notes, escape=True))
+            lines.append(_line(1, "NOTE", fam.notes))
         if fam.marriage_order is not None:
             lines.append(_line(1, "_ORDER", str(fam.marriage_order)))
         if fam.gap:
@@ -275,7 +292,7 @@ def export_gedcom(db: Session, tree: FamilyTree, archive: bool = True) -> str:
         if src.date:
             lines.append(_line(1, "DATE", src.date))
         if src.notes:
-            lines.append(_line(1, "NOTE", src.notes, escape=True))
+            lines.append(_line(1, "NOTE", src.notes))
 
     lines.append("0 TRLR")
     text = "\n".join(lines) + "\n"
@@ -287,7 +304,7 @@ def export_gedcom(db: Session, tree: FamilyTree, archive: bool = True) -> str:
         latest = db.scalar(
             select(GedcomFile.file_hash)
             .where(GedcomFile.tree_id == tree.id, GedcomFile.direction == "export")
-            .order_by(GedcomFile.created_at.desc())
+            .order_by(GedcomFile.created_at.desc(), GedcomFile.id.desc())
             .limit(1)
         )
         if latest != file_hash:

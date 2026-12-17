@@ -19,10 +19,10 @@ from database import get_db
 from models import Child, Family, FamilyTree, Individual
 from routers.individuals import PhotoBatchRequest, photos_for
 from schemas import DescendantNode, DescendantUnion, TreeNode
+from services.deep_json import chart_response
+from services.family_graph import ancestor_ids, parent_family_rank
 
 router = APIRouter(prefix="/api/trees/{tree_id}", tags=["visualization"])
-
-MAX_GENERATIONS = 500
 
 # Reachable set for the descendant view: from each person follow (a) the
 # children of any family they are a parent of, and (b) their spouses — so a
@@ -59,35 +59,6 @@ _REACH_CTE = text(
     """
 )
 
-# Ancestor closure as (individual, generation) rows walking child -> parents.
-#
-# UNION (not UNION ALL) deduplicates the working set, so pedigree collapse (the
-# same ancestor reachable along many distinct lines) can't enumerate every path
-# — the old ARRAY[]-path version did exactly that and went exponential on dense
-# trees. Without a per-path cycle check, a data cycle would otherwise recurse
-# forever at ever-increasing generation numbers, so the :max_gen bound is the
-# termination backstop (and thus the cycle guard).
-_ANCESTOR_CTE = text(
-    """
-    WITH RECURSIVE ancestors(individual_id, generation) AS (
-        SELECT i.id, 0
-        FROM individuals i
-        WHERE i.id = :root AND i.tree_id = :tree
-        UNION
-        SELECT parent.individual_id, a.generation + 1
-        FROM ancestors a
-        JOIN children ch ON ch.individual_id = a.individual_id
-        JOIN families f ON f.id = ch.family_id AND f.tree_id = :tree
-        JOIN LATERAL (VALUES (f.husband_id), (f.wife_id)) AS parent(individual_id)
-            ON parent.individual_id IS NOT NULL
-        WHERE a.generation < :max_gen
-    )
-    SELECT individual_id, MIN(generation) AS generation
-    FROM ancestors
-    GROUP BY individual_id
-    """
-)
-
 # The node builders below only emit the fields the charts render, so the
 # columns they never touch are deferred in the bulk loads — notes and places
 # can dominate the wire size of a large tree. Deferral (not omission) is safe
@@ -114,6 +85,7 @@ def _individual_node(indi: Individual, generation: int) -> TreeNode:
         given_name=indi.given_name,
         middle_name=indi.middle_name,
         surname=indi.surname,
+        name_suffix=indi.name_suffix,
         married_name=indi.married_name,
         nickname=indi.nickname,
         sex=indi.sex,
@@ -131,6 +103,7 @@ def _desc_node(indi: Individual, generation: int) -> DescendantNode:
         given_name=indi.given_name,
         middle_name=indi.middle_name,
         surname=indi.surname,
+        name_suffix=indi.name_suffix,
         married_name=indi.married_name,
         nickname=indi.nickname,
         sex=indi.sex,
@@ -179,7 +152,7 @@ def build_descendants(db: Session, tree: FamilyTree, individual_id: uuid.UUID) -
         all_kids = db.scalars(
             select(Child)
             .where(Child.family_id.in_(list(fam_children)))
-            .order_by(Child.family_id, Child.birth_order)
+            .order_by(Child.family_id, Child.birth_order, Child.individual_id)
         )
         for k in all_kids:
             fam_children[k.family_id].append(k.individual_id)
@@ -270,11 +243,7 @@ def build_ancestors(db: Session, tree: FamilyTree, individual_id: uuid.UUID) -> 
     """Assemble the ancestor (pedigree) tree for a root person. Shared by the
     authenticated route and the public share-link route."""
     root = require_in_tree(db, tree, Individual, individual_id)
-    rows = db.execute(
-        _ANCESTOR_CTE, {"root": root.id, "tree": tree.id, "max_gen": MAX_GENERATIONS}
-    ).all()
-    generation_by_id = {row.individual_id: row.generation for row in rows}
-    member_ids = set(generation_by_id)
+    member_ids = ancestor_ids(db, tree, root.id) | {root.id}
 
     individuals = {
         i.id: i
@@ -293,12 +262,18 @@ def build_ancestors(db: Session, tree: FamilyTree, individual_id: uuid.UUID) -> 
         )
     )
 
-    child_to_family = {}
+    # One pair of parents per person. Someone with several families of origin
+    # (birth and adoptive, say) always shows the same one: see parent_family_rank.
+    child_to_family: dict[uuid.UUID, Family] = {}
     if families:
         fam_by_id = {fam.id: fam for fam in families}
+        best: dict[uuid.UUID, tuple] = {}
         for ch in db.scalars(select(Child).where(Child.family_id.in_(list(fam_by_id)))):
-            if ch.individual_id in individuals:
-                child_to_family[ch.individual_id] = fam_by_id[ch.family_id]
+            fam = fam_by_id[ch.family_id]
+            rank = parent_family_rank(fam, ch.relation)
+            if ch.individual_id in individuals and rank < best.get(ch.individual_id, (float("inf"),)):
+                best[ch.individual_id] = rank
+                child_to_family[ch.individual_id] = fam
 
     # Each member's parents. A self-referential family (someone recorded as
     # their own parent) is skipped — it would otherwise link a node to itself.
@@ -318,13 +293,13 @@ def build_ancestors(db: Session, tree: FamilyTree, individual_id: uuid.UUID) -> 
     # build_descendants handles revisits. Sharing one node object across every
     # line it appears on (the old approach) re-serialized shared ancestors once
     # per distinct path, which went exponential under pedigree collapse.
-    root_node = _individual_node(individuals[root.id], generation_by_id[root.id])
+    root_node = _individual_node(individuals[root.id], 0)
     expanded: set[uuid.UUID] = {root.id}
     stack: list[tuple[TreeNode, uuid.UUID]] = [(root_node, root.id)]
     while stack:
         node, pid = stack.pop()
         for parent_id in parents_of.get(pid, ()):
-            parent_node = _individual_node(individuals[parent_id], generation_by_id[parent_id])
+            parent_node = _individual_node(individuals[parent_id], node.generation + 1)
             node.children.append(parent_node)
             if parent_id not in expanded:
                 expanded.add(parent_id)
@@ -338,8 +313,8 @@ def descendants(
     individual_id: uuid.UUID,
     tree: FamilyTree = Depends(get_accessible_tree),
     db: Session = Depends(get_db),
-) -> DescendantNode:
-    return build_descendants(db, tree, individual_id)
+) -> Response:
+    return chart_response(build_descendants(db, tree, individual_id))
 
 
 @router.get("/ancestors/{individual_id}", response_model=TreeNode)
@@ -347,8 +322,8 @@ def ancestors(
     individual_id: uuid.UUID,
     tree: FamilyTree = Depends(get_accessible_tree),
     db: Session = Depends(get_db),
-) -> TreeNode:
-    return build_ancestors(db, tree, individual_id)
+) -> Response:
+    return chart_response(build_ancestors(db, tree, individual_id))
 
 
 @router.post("/photos", response_model=dict[str, str])

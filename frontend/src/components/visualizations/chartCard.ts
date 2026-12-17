@@ -53,20 +53,23 @@ function fitText(text: string, font: string, maxW: number): string {
 /** Size plus the fitted (ellipsized) display strings — both deterministic for a
  * given data object, so they're cached together. */
 interface CardMetrics extends CardSize {
+  hasPhoto: boolean;
   line1: string;
   line2: string;
   lifespan: string;
 }
 
-// Metrics are stable for a given data object; the WeakMap makes repeated
+// Metrics are stable for a given data object, except that a photo can be
+// attached to it (or taken off) after it was first drawn. The WeakMap makes repeated
 // lookups (layout passes + draw) free and evaporates with the data on refetch.
 // Caching the FITTED strings too means drawCard never re-runs the measureText
 // binary search on a rebuild — the size already fixed what fits.
 const metricsCache = new WeakMap<CardPerson, CardMetrics>();
 
 function cardMetrics(p: CardPerson): CardMetrics {
+  const hasPhoto = !!p.photo_url;
   const cached = metricsCache.get(p);
-  if (cached) return cached;
+  if (cached?.hasPhoto === hasPhoto) return cached;
   const { line1, line2 } = nameLines(p);
   const lifespan = formatLifespan(p);
   const textW = Math.max(
@@ -74,7 +77,7 @@ function cardMetrics(p: CardPerson): CardMetrics {
     line2 ? textWidth(line2, NAME_FONT) : 0,
     lifespan ? textWidth(lifespan, LIFE_FONT) : 0
   );
-  const photoW = p.photo_url ? PHOTO_SPACE : 0;
+  const photoW = hasPhoto ? PHOTO_SPACE : 0;
   // ceil + 1: never round the box BELOW the measured text width, or the text
   // that sized the box would then be "too wide" for it and get an ellipsis.
   const w = Math.ceil(
@@ -82,9 +85,10 @@ function cardMetrics(p: CardPerson): CardMetrics {
   );
   const lines = 1 + (line2 ? 1 : 0) + (lifespan ? 1 : 0);
   let h = lines === 1 ? 34 : lines === 2 ? 48 : MAX_NODE_H;
-  if (p.photo_url) h = Math.max(h, 46); // the 17px-radius photo circle needs room
+  if (hasPhoto) h = Math.max(h, 46); // the 17px-radius photo circle needs room
   const maxTextW = w - PAD_X * 2 - photoW;
   const metrics: CardMetrics = {
+    hasPhoto,
     w,
     h,
     line1: fitText(line1, NAME_FONT, maxTextW),
@@ -108,6 +112,7 @@ export interface CardPerson {
   middle_name: string | null;
   surname: string | null;
   married_name?: string | null;
+  name_suffix?: string | null;
   nickname?: string | null;
   sex: string | null;
   birth_date: string | null;
@@ -159,7 +164,7 @@ export function readPalette(el: Element): Palette {
 }
 
 /** The two-line card name: given name + nickname + middle initial(s) on the top
- * line (e.g. 'Robert "Bob" J.'), surname on the bottom line ('Anderson'). When
+ * line (e.g. 'Robert "Bob" J.'), surname and suffix on the bottom line ('Anderson Jr.'). When
  * there is no given name (e.g. an unknown placeholder), the surname — or
  * "Unknown" — takes the single top line instead. */
 export function nameLines(p: CardPerson): { line1: string; line2: string } {
@@ -179,7 +184,7 @@ export function nameLines(p: CardPerson): { line1: string; line2: string } {
     .join(" ")
     .trim();
   // Display the married surname when set, otherwise the birth surname.
-  const surname = (p.married_name || p.surname || "").trim();
+  const surname = [p.married_name || p.surname, p.name_suffix].filter(Boolean).join(" ").trim();
   if (!given) return { line1: surname || "Unknown", line2: "" };
   return { line1: given, line2: surname };
 }

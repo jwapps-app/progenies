@@ -1,6 +1,12 @@
-import { defineConfig, loadEnv } from "vite";
+import { defineConfig, loadEnv, type ViteDevServer } from "vite";
 import react from "@vitejs/plugin-react";
 import { VitePWA } from "vite-plugin-pwa";
+
+/** Defined by public/sw-offline.js in the service worker's global scope. */
+interface OfflineHelpers {
+  offlineKey(request: Request): string;
+  offlineForget(request: Request, response: Response, cacheName: string): Promise<Response>;
+}
 
 // PWA manifest + service worker (Phase 1: offline-capable app shell).
 // The brand name is env-driven (VITE_APP_NAME) so the app can be rebranded
@@ -42,6 +48,7 @@ export default defineConfig(({ mode, command }) => {
               clientsClaim: true,
               skipWaiting: true,
               cleanupOutdatedCaches: true,
+              importScripts: ["sw-offline.js"],
               // Always try the network for the app HTML first (fall back to the
               // cached shell only when offline). This is what stops "my update
               // never shows up": the newest index.html — which points at the
@@ -60,13 +67,33 @@ export default defineConfig(({ mode, command }) => {
                 // a plane, showing relatives). Mutations are never cached.
                 // Deliberately excludes /public/ — an unauthenticated share link
                 // shouldn't leave another family's tree data cached on the
-                // device, and share views are transient.
+                // device, and share views are transient. Also excludes account
+                // lists and GEDCOM exports, which no offline view needs.
+                // Entries are kept per account and cleared at sign-out: see
+                // public/sw-offline.js and src/utils/offlineData.ts.
                 {
                   urlPattern: ({ url, request }: { url: URL; request: Request }) =>
-                    request.method === "GET" && url.pathname.startsWith("/api/"),
+                    request.method === "GET" &&
+                    request.headers.has("Authorization") &&
+                    url.pathname.startsWith("/api/trees") &&
+                    !url.pathname.endsWith("/export"),
                   handler: "NetworkFirst",
                   options: {
-                    cacheName: "api-reads",
+                    cacheName: "api-reads-by-account",
+                    plugins: [
+                      {
+                        // These run inside the service worker, where
+                        // sw-offline.js has defined the helpers.
+                        cacheKeyWillBeUsed: async ({ request }) =>
+                          (self as unknown as OfflineHelpers).offlineKey(request),
+                        fetchDidSucceed: async ({ request, response }) =>
+                          (self as unknown as OfflineHelpers).offlineForget(
+                            request,
+                            response,
+                            "api-reads-by-account"
+                          ),
+                      },
+                    ],
                     networkTimeoutSeconds: 8,
                     expiration: { maxEntries: 300, maxAgeSeconds: 60 * 60 * 24 * 30 },
                   },
@@ -99,7 +126,7 @@ export default defineConfig(({ mode, command }) => {
   const killDevServiceWorker = {
     name: "kill-dev-service-worker",
     apply: "serve" as const,
-    configureServer(server: { middlewares: { use: (fn: (req: any, res: any, next: () => void) => void) => void } }) {
+    configureServer(server: ViteDevServer) {
       const selfDestruct = [
         "self.addEventListener('install', () => self.skipWaiting());",
         "self.addEventListener('activate', (event) => {",
@@ -112,7 +139,7 @@ export default defineConfig(({ mode, command }) => {
         "});",
       ].join("\n");
       server.middlewares.use((req, res, next) => {
-        const url = (req.url || "").split("?")[0];
+        const url = (req.originalUrl ?? "").split("?")[0];
         if (url === "/sw.js" || url === "/service-worker.js") {
           res.setHeader("Content-Type", "application/javascript");
           res.setHeader("Cache-Control", "no-store");

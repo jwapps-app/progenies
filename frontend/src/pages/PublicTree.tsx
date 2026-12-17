@@ -10,6 +10,10 @@ import type { AncestorNode, PublicFamily, PublicIndividual, TreeNode } from "../
 import { displayName } from "../types";
 import { APP_NAME } from "../branding";
 
+type Chart =
+  | { key: string; mode: "descendants"; root: TreeNode }
+  | { key: string; mode: "ancestors"; root: AncestorNode };
+
 /** Pick the person whose descendant view covers the most of the tree: someone
  * with children who is nobody's child (a top ancestor). Mirrors TreeView's
  * defaultRoot without importing the whole page. */
@@ -40,21 +44,24 @@ export default function PublicTreePage() {
   const [individuals, setIndividuals] = useState<PublicIndividual[]>([]);
   const [rootId, setRootId] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<"descendants" | "ancestors">("descendants");
-  const [treeData, setTreeData] = useState<TreeNode | null>(null);
-  const [ancestorData, setAncestorData] = useState<AncestorNode | null>(null);
+  // The chart together with what it was loaded for. Only the one that was
+  // asked for is ever shown: a failed load must not leave the previous
+  // person's chart standing under the new name.
+  const [chart, setChart] = useState<Chart | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [chartError, setChartError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   // Chart payloads carry no photos; they're fetched in one batch per chart and
   // attached to the nodes (cached per link, so re-rooting only asks for new ids).
-  const loadPhotos = usePhotoCache(token || null, (ids) => api.publicPhotos(token, ids));
+  const photos = usePhotoCache(token, api.publicPhotos);
 
   useEffect(() => {
     // Fresh link (first load, or the fragment changed): start over.
     setTreeName("");
     setIndividuals([]);
     setRootId(null);
-    setTreeData(null);
-    setAncestorData(null);
+    setChart(null);
+    setChartError(null);
     setError(null);
     if (!token) {
       setLoading(false);
@@ -89,43 +96,41 @@ export default function PublicTreePage() {
     };
   }, [token]);
 
+  const wanted = `${token}:${viewMode}:${rootId}`;
   useEffect(() => {
     if (!token || !rootId) return;
     let cancelled = false;
-    const onErr = (err: unknown) =>
-      !cancelled && setError(err instanceof Error ? err.message : "Failed to load chart");
-    // Cached photos attach before the chart goes into state; any the batch
-    // fetch adds afterwards re-render it via a shallow clone of the same root
-    // (same root id, so the chart keeps its pan/zoom rather than refitting).
-    if (viewMode === "ancestors") {
-      api
-        .publicAncestors(token, rootId)
-        .then((d) => {
-          if (cancelled) return;
-          const pending = loadPhotos(d);
-          setAncestorData(d);
-          void pending.then((added) => {
-            if (added) setAncestorData((cur) => (cur === d ? { ...d } : cur));
-          });
-        })
-        .catch(onErr);
-    } else {
-      api
-        .publicDescendants(token, rootId)
-        .then((d) => {
-          if (cancelled) return;
-          const pending = loadPhotos(d);
-          setTreeData(d);
-          void pending.then((added) => {
-            if (added) setTreeData((cur) => (cur === d ? { ...d } : cur));
-          });
-        })
-        .catch(onErr);
-    }
+    setChartError(null);
+    const show = (loaded: Chart) => {
+      if (cancelled) return;
+      // Cached photos attach before the chart goes into state; any the batch
+      // fetch adds afterwards re-render it via a shallow clone of the same root
+      // (same root id, so the chart keeps its pan/zoom rather than refitting).
+      const pending = photos.load(loaded.root);
+      setChart(loaded);
+      void pending.then((added) => {
+        if (added)
+          setChart((cur) =>
+            cur === loaded ? ({ ...loaded, root: { ...loaded.root } } as Chart) : cur
+          );
+      });
+    };
+    const request =
+      viewMode === "ancestors"
+        ? api
+            .publicAncestors(token, rootId)
+            .then((root) => show({ key: wanted, mode: "ancestors", root }))
+        : api
+            .publicDescendants(token, rootId)
+            .then((root) => show({ key: wanted, mode: "descendants", root }));
+    request.catch((err) => {
+      if (!cancelled) setChartError(err instanceof Error ? err.message : "Failed to load chart");
+    });
     return () => {
       cancelled = true;
     };
-  }, [token, rootId, viewMode, loadPhotos]);
+  }, [token, rootId, viewMode, wanted, photos]);
+  const shown = chart?.key === wanted ? chart : null;
 
   const sorted = useMemo(
     () => [...individuals].sort((a, b) => displayName(a).localeCompare(displayName(b))),
@@ -181,23 +186,21 @@ export default function PublicTreePage() {
         <ThemeToggle />
       </header>
 
-      {error && (
+      {(error ?? chartError) && (
         <p className="bg-red-50 px-4 py-2 text-sm text-red-700 dark:bg-red-950/50 dark:text-red-300">
-          {error}
+          {error ?? chartError}
         </p>
       )}
 
       <main className="min-h-0 flex-1 bg-slate-50 dark:bg-slate-900">
-        {loading ? (
+        {loading || (rootId && !shown && !chartError) ? (
           <div className="flex h-full items-center justify-center text-gray-500 dark:text-slate-400">
             Loading…
           </div>
-        ) : viewMode === "ancestors" ? (
-          ancestorData ? (
-            <AncestorChart root={ancestorData} onSelect={onSelect} theme={theme} />
-          ) : null
-        ) : treeData ? (
-          <DescendantPyramid root={treeData} onSelect={onSelect} theme={theme} />
+        ) : shown?.mode === "ancestors" ? (
+          <AncestorChart root={shown.root} onSelect={onSelect} theme={theme} />
+        ) : shown ? (
+          <DescendantPyramid root={shown.root} onSelect={onSelect} theme={theme} />
         ) : null}
       </main>
     </div>

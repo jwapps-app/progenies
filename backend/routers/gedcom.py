@@ -5,13 +5,13 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from auth.deps import get_accessible_tree, get_current_user, get_editable_tree, tree_role
 from database import get_db
-from models import FamilyTree, GedcomFile, User
+from models import FamilyTree, ImportFingerprint, User
 from schemas import ImportSummary
+from services.family_graph import lock_tree
 from services.gedcom_export import export_gedcom
 from services.gedcom_import import import_gedcom
 
@@ -36,21 +36,15 @@ def _guarded_import(
     """Duplicate-hash check + import as ONE synchronous unit.
 
     Re-importing the same file silently doubles every person and family (an
-    easy accidental double-tap). The archive already records each import's
-    hash — reject an exact repeat unless the caller explicitly forces it.
-    The hash lookup lives here, not in the async route, because it is a
-    blocking database call (it would stall the event loop) — and running the
-    check and the import in the same transaction narrows the window where two
-    identical concurrent uploads both pass the check.
+    easy accidental double-tap), so an exact repeat is rejected unless the
+    caller explicitly forces it. Holding the tree's lock from the check to the
+    commit makes a simultaneous identical upload wait, then find the first
+    one's fingerprint. Not in the async route because it is all blocking
+    database work, which would stall the event loop.
     """
+    lock_tree(db, tree)
     if not force:
-        already = db.scalar(
-            select(GedcomFile.id).where(
-                GedcomFile.tree_id == tree.id,
-                GedcomFile.direction == "import",
-                GedcomFile.file_hash == file_hash,
-            )
-        )
+        already = db.get(ImportFingerprint, (tree.id, file_hash))
         if already is not None:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,

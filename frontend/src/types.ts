@@ -40,6 +40,8 @@ export interface Individual {
   middle_name: string | null;
   surname: string | null;
   married_name: string | null;
+  /** Jr., Sr., III… */
+  name_suffix: string | null;
   /** Familiar name, shown in quotes (e.g. Robert "Bob" Smith). */
   nickname: string | null;
   sex: string | null;
@@ -95,6 +97,8 @@ export interface PublicIndividual {
   middle_name: string | null;
   surname: string | null;
   married_name: string | null;
+  /** Jr., Sr., III… */
+  name_suffix: string | null;
   nickname: string | null;
   sex: string | null;
   birth_date: string | null;
@@ -130,6 +134,7 @@ export interface TreeNode {
   middle_name: string | null;
   surname: string | null;
   married_name?: string | null;
+  name_suffix?: string | null;
   nickname?: string | null;
   sex: string | null;
   birth_date: string | null;
@@ -153,6 +158,9 @@ export interface AncestorNode {
   given_name: string | null;
   middle_name: string | null;
   surname: string | null;
+  married_name?: string | null;
+  name_suffix?: string | null;
+  nickname?: string | null;
   sex: string | null;
   birth_date: string | null;
   death_date: string | null;
@@ -194,11 +202,61 @@ export interface ImportSummary {
   warnings: string[];
 }
 
+/** Whether the first (administrator) account can be created, and what for. */
+export interface RegistrationStatus {
+  open: boolean;
+  token_required: boolean;
+  /** No account exists, and the server isn't configured to allow making one. */
+  needs_configuration: boolean;
+}
+
+export interface Deletion {
+  undo_id: string;
+}
+
+export interface RelativeCreate {
+  relationship: "spouse" | "child" | "parent" | "descendant";
+  person: Partial<Individual>;
+  /** Child only: the couple to add them to; absent = a new single parent. */
+  family_id?: string;
+  relation?: string;
+  /** Spouse only. */
+  unmarried?: boolean;
+}
+
+/** `expected` is what the change was based on; the server refuses (409) if the
+ * family no longer matches. Required when replacing `children`, since the list
+ * would erase anything someone else had added. */
+export type FamilyUpdate = Partial<Omit<Family, "children">> &
+  (
+    | { children?: undefined; expected?: Partial<Pick<Family, "husband_id" | "wife_id">> }
+    | { children: ChildRef[]; expected: Pick<Family, "children"> }
+  );
+
+export interface FamilyPair {
+  keep_family_id: string;
+  drop_family_id: string;
+}
+
+export interface FieldConflict {
+  field: string;
+  kept: string;
+  discarded: string;
+}
+
+export interface MergePreview {
+  conflicts: FieldConflict[];
+  couples: (FamilyPair & { partner_id: string; conflicts: FieldConflict[] })[];
+  blocked: string | null;
+  married_to_each_other: boolean;
+}
+
 type NamedPerson = {
   given_name: string | null;
   middle_name?: string | null;
   surname: string | null;
   married_name?: string | null;
+  name_suffix?: string | null;
   nickname?: string | null;
 };
 
@@ -215,6 +273,7 @@ export function displayName(person: NamedPerson | null | undefined): string {
     nick ? `"${nick}"` : null,
     person.middle_name,
     displaySurname(person),
+    person.name_suffix,
   ]
     .filter(Boolean)
     .join(" ")

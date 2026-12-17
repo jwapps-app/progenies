@@ -114,10 +114,11 @@ jobs:
 
   # Image builds only on push to main / manual dispatch — PRs get the checks
   # above, the weekly schedule is audit-only. The two builds are separate jobs
-  # so they run in parallel.
+  # so they run in parallel, each after ALL the tests. They push only the
+  # commit's own tag; `latest` moves in the `promote` job below.
   image-backend:
     runs-on: ubuntu-latest
-    needs: backend-tests
+    needs: [backend-tests, frontend-checks]
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     permissions:
       contents: read
@@ -139,15 +140,13 @@ jobs:
           context: ./backend
           push: true
           platforms: linux/amd64
-          tags: |
-            ghcr.io/${{ github.repository }}-backend:latest
-            ghcr.io/${{ github.repository }}-backend:${{ github.sha }}
+          tags: ghcr.io/${{ github.repository }}-backend:${{ github.sha }}
           cache-from: type=gha,scope=backend
           cache-to: type=gha,scope=backend,mode=max
 
   image-web:
     runs-on: ubuntu-latest
-    needs: frontend-checks
+    needs: [backend-tests, frontend-checks]
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     permissions:
       contents: read
@@ -170,8 +169,34 @@ jobs:
           file: ./frontend/Dockerfile.prod
           push: true
           platforms: linux/amd64
-          tags: |
-            ghcr.io/${{ github.repository }}-web:latest
-            ghcr.io/${{ github.repository }}-web:${{ github.sha }}
+          tags: ghcr.io/${{ github.repository }}-web:${{ github.sha }}
           cache-from: type=gha,scope=web
           cache-to: type=gha,scope=web,mode=max
+
+  # `latest` is what production runs, and the two images only work as a pair:
+  # move it for both, and only once both exist for this commit. A manual run on
+  # another branch publishes that commit's tag but never `latest`.
+  promote:
+    runs-on: ubuntu-latest
+    needs: [image-backend, image-web]
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Point latest at this commit's images
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          docker buildx imagetools inspect "$IMAGE-backend:$SHA" > /dev/null
+          docker buildx imagetools inspect "$IMAGE-web:$SHA" > /dev/null
+          docker buildx imagetools create --tag "$IMAGE-backend:latest" "$IMAGE-backend:$SHA"
+          docker buildx imagetools create --tag "$IMAGE-web:latest" "$IMAGE-web:$SHA"
